@@ -15,7 +15,9 @@ from app.db import (
     get_or_create_clinic,
     get_all_clinics,
     upsert_template,
+    get_latest_template_history_by_clinic,
     get_all_templates_with_names,
+    insert_template_history,
     add_correction,
     insert_user,
 )
@@ -316,6 +318,62 @@ def test_get_all_templates_with_names_empty(temp_db: Path) -> None:
     """テンプレート未登録時に空リストが返る"""
     templates = get_all_templates_with_names(temp_db)
     assert templates == []
+
+
+def test_get_latest_template_history_by_clinic(temp_db: Path) -> None:
+    """クリニックの template_history は最新 version の 1 件を返す。"""
+    upsert_clinic(temp_db, "clinic-1", "X")
+    upsert_template(temp_db, "tmpl-1", "clinic-1", version=1, coords_corrections={"name": "v1"})
+
+    assert get_latest_template_history_by_clinic(temp_db, "clinic-1") is None
+
+    for version in range(1, 4):
+        insert_template_history(
+            temp_db,
+            f"history-{version}",
+            "tmpl-1",
+            "clinic-1",
+            version,
+            {"name": f"v{version}"},
+            None,
+        )
+
+    result = get_latest_template_history_by_clinic(temp_db, "clinic-1")
+    assert result is not None
+    assert result["version"] == 3
+    assert result["coords_corrections"] == {"name": "v3"}
+
+
+def test_get_latest_template_history_ignores_version_zero_and_null_coords(temp_db: Path) -> None:
+    """version 0 または coords なしの履歴は参照候補にしない。"""
+    upsert_clinic(temp_db, "clinic-1", "X")
+    upsert_template(temp_db, "tmpl-1", "clinic-1", version=1, coords_corrections={"name": "v1"})
+    insert_template_history(temp_db, "history-0", "tmpl-1", "clinic-1", 0, None, None)
+
+    assert get_latest_template_history_by_clinic(temp_db, "clinic-1") is None
+
+
+def test_get_latest_template_history_same_version_uses_latest_created_at(temp_db: Path) -> None:
+    """同じ version の履歴が複数ある場合は最新作成時刻の行を返す。"""
+    upsert_clinic(temp_db, "clinic-1", "X")
+    upsert_template(temp_db, "tmpl-1", "clinic-1", version=1, coords_corrections={"name": "v1"})
+    insert_template_history(temp_db, "history-old", "tmpl-1", "clinic-1", 1, {"name": "old"}, None)
+    insert_template_history(temp_db, "history-new", "tmpl-1", "clinic-1", 1, {"name": "new"}, None)
+
+    result = get_latest_template_history_by_clinic(temp_db, "clinic-1")
+    assert result is not None
+    assert result["coords_corrections"] == {"name": "new"}
+
+
+def test_get_latest_template_history_is_isolated_by_clinic(temp_db: Path) -> None:
+    """他クリニックの履歴を返さない。"""
+    upsert_clinic(temp_db, "clinic-1", "X")
+    upsert_clinic(temp_db, "clinic-2", "Y")
+    upsert_template(temp_db, "tmpl-1", "clinic-1", version=1, coords_corrections={"name": "v1"})
+    upsert_template(temp_db, "tmpl-2", "clinic-2", version=1, coords_corrections={"name": "other"})
+    insert_template_history(temp_db, "history-2", "tmpl-2", "clinic-2", 1, {"name": "other"}, None)
+
+    assert get_latest_template_history_by_clinic(temp_db, "clinic-1") is None
 
 
 class TestGetClinicById:

@@ -476,6 +476,47 @@ def get_latest_template_by_clinic(db_path: str | Path, clinic_id: str) -> Option
         conn.close()
 
 
+def get_latest_template_history_by_clinic(db_path: str | Path, clinic_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve the latest (highest version) template_history row for a clinic.
+
+    Args:
+        db_path: Path to the SQLite database.
+        clinic_id: The clinic ID.
+
+    Returns:
+        Optional[Dict[str, Any]]: Row as a dict with coords_corrections decoded,
+        or None if no history exists.
+    """
+    conn = get_db_connection(db_path)
+    try:
+        cursor = conn.execute(
+            """
+            SELECT id, template_id, clinic_id, version, coords_corrections,
+                   changed_fields, change_reason, receipt_id, created_at
+            FROM template_history
+            WHERE clinic_id = ?
+              AND version >= 1
+              AND coords_corrections IS NOT NULL
+              AND coords_corrections != '{}'
+            ORDER BY version DESC, created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (clinic_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+
+        result = dict(row)
+        if result["coords_corrections"]:
+            result["coords_corrections"] = json.loads(result["coords_corrections"])
+        if result["changed_fields"]:
+            result["changed_fields"] = json.loads(result["changed_fields"])
+        return result
+    finally:
+        conn.close()
+
+
 def insert_template_history(
     db_path: str | Path,
     history_id: str,

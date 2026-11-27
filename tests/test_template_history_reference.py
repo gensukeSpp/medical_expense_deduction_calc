@@ -1,0 +1,318 @@
+"""Issue #64: template_history 参照判定の純関数・参照チェッカのテスト。"""
+
+from __future__ import annotations
+
+import pytest
+
+
+@pytest.fixture
+def temp_db(tmp_path):
+    """Issue #64 用の schema 適用済み一時 DB。"""
+    from app.db_migrations import run_migrations
+
+    db_path = tmp_path / "test_db.sqlite3"
+    run_migrations(db_path, "docs/schema.sql")
+    return db_path
+
+
+def _box(y0: int, y1: int) -> list:
+    """上辺 y0 / 下辺 y1 の 4 点 box を生成（x は固定）。"""
+    return [[0, y0], [100, y0], [100, y1], [0, y1]]
+
+
+def _entry(text: str, y0: int, y1: int) -> dict:
+    return {"text": text, "confidence": 0.9, "box": _box(y0, y1)}
+
+
+def _span() -> list:
+    return [_entry("合計", 10, 20), _entry("様", 100, 110), _entry("3,800円", 15, 25)]
+
+
+def test_doc_y_span():
+    from app.services.template_history_reference import doc_y_span
+
+    assert doc_y_span(_span()) == 100
+
+
+def test_is_far_boundary():
+    from app.services.template_history_reference import is_far
+
+    span = 100
+    assert is_far(0, 24, span, 0.25) is False
+    assert is_far(0, 26, span, 0.25) is True
+
+
+def test_find_label_y_sama():
+    from app.services.template_history_reference import find_label_y
+
+    entries = [_entry("山田太郎", 100, 110), _entry("様", 100, 110), _entry("合計", 10, 20)]
+    assert find_label_y(entries, ("様", "氏名")) == 105
+
+
+def test_find_value_y_matched():
+    from app.services.template_history_reference import find_value_y
+
+    entries = [_entry("3,800円", 15, 25), _entry("合計", 10, 20)]
+    assert find_value_y(entries, "3,800円") == 20
+
+
+def test_value_empty_is_anomaly():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "", "clinic": "X", "amount": None, "date": None}
+    assert evaluate_extraction(_span(), structured) == {"name": True, "amount": True}
+
+
+def test_value_missing_in_ocr_is_anomaly():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [_entry("様", 100, 110), _entry("合計", 10, 20)]
+    assert evaluate_extraction(entries, structured)["name"] is True
+
+
+def test_value_far_from_label_is_anomaly():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110), _entry("合計", 10, 20), _entry("3,800", 15, 25)]
+    assert evaluate_extraction(entries, structured)["name"] is True
+
+
+def test_near_label_not_anomaly():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [_entry("山田", 100, 110), _entry("様", 100, 110), _entry("合計", 10, 20), _entry("3,800円", 15, 25)]
+    res = evaluate_extraction(entries, structured)
+    assert res == {"name": False, "amount": False}
+
+
+def test_missing_label_is_not_anomaly_when_value_is_found():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [_entry("山田", 100, 110), _entry("3,800", 15, 25)]
+    assert evaluate_extraction(entries, structured) == {"name": False, "amount": False}
+
+
+def test_label_variants_are_recognized():
+    from app.services.template_history_reference import find_label_y
+
+    entries = [
+        _entry("学様", 100, 110),
+        _entry("保険合計", 10, 20),
+    ]
+    assert find_label_y(entries, ("様", "氏名")) == 105
+    assert find_label_y(entries, ("合計",)) == 15
+
+
+def test_rotated_box_uses_all_points_for_center_and_span():
+    from app.services.template_history_reference import box_y_center, doc_y_span
+
+    rotated = [[10, 78], [12, 72], [50, 80], [48, 86]]
+    entries = [{"text": "回転", "box": rotated}]
+    assert box_y_center(rotated) == 79
+    assert doc_y_span(entries) == 14
+
+
+def test_label_is_paired_with_nearest_label_above_value():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [
+        _entry("山田", 800, 810),
+        _entry("様", 790, 800),
+        _entry("保険合計", 10, 20),
+        _entry("領収額合計", 780, 790),
+        _entry("3,800円", 800, 810),
+    ]
+    assert evaluate_extraction(entries, structured) == {"name": False, "amount": False}
+
+
+def test_duplicate_value_uses_pair_with_nearest_label():
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [
+        _entry("山田", 10, 20),
+        _entry("山田", 800, 810),
+        _entry("様", 790, 800),
+        _entry("保険合計", 10, 20),
+        _entry("領収額合計", 780, 790),
+        _entry("3,800円", 800, 810),
+        _entry("3,800円", 15, 25),
+    ]
+    assert evaluate_extraction(entries, structured) == {"name": False, "amount": False}
+
+
+def test_reference_no_anomaly_no_display():
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    entries = [_entry("山田", 100, 110), _entry("様", 100, 110), _entry("合計", 10, 20), _entry("3,800", 15, 25)]
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(
+        db_load_history=lambda db, clinic_id: None,
+        db_clinic_name_to_id=lambda db, name: "cl1",
+        log=logs.append,
+    )
+
+    assert checker.check(entries, structured, "/tmp/x.db") is None
+    assert logs == []
+
+
+def test_reference_anomaly_no_history_no_display():
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110), _entry("合計", 10, 20), _entry("3,800", 15, 25)]
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(
+        db_load_history=lambda db, clinic_id: None,
+        db_clinic_name_to_id=lambda db, name: "cl1",
+        log=logs.append,
+    )
+
+    assert checker.check(entries, structured, "/tmp/x.db") is None
+    assert logs == []
+
+
+def test_reference_anomaly_with_history_displays():
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110), _entry("合計", 10, 20), _entry("3,800", 15, 25)]
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    history = {
+        "version": 3,
+        "coords_corrections": {"name": [[0, 100, 10, 110]], "amount": [[0, 10, 10, 20]]},
+    }
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(
+        db_load_history=lambda db, clinic_id: history,
+        db_clinic_name_to_id=lambda db, name: "cl1",
+        log=logs.append,
+    )
+
+    assert checker.check(entries, structured, "/tmp/x.db") == history
+    assert any("template_history" in message and "cl1" in message for message in logs)
+
+
+def test_reference_no_clinic_id_no_display():
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110), _entry("合計", 10, 20), _entry("3,800", 15, 25)]
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(
+        db_load_history=lambda db, clinic_id: {"version": 1, "coords_corrections": {}},
+        db_clinic_name_to_id=lambda db, name: None,
+        log=logs.append,
+    )
+
+    assert checker.check(entries, structured, "/tmp/x.db") is None
+    assert logs == []
+
+
+def test_reference_without_db_path_does_not_display():
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110)]
+    structured = {"name": "山田", "clinic": "X", "amount": None, "date": None}
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(log=logs.append)
+
+    assert checker.check(entries, structured, None) is None
+    assert logs == []
+
+
+def test_reference_supports_words_dict_ocr_json():
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    ocr_json = {"words": [_entry("山田", 10, 20), _entry("様", 100, 110)]}
+    structured = {"name": "山田", "clinic": "X", "amount": None, "date": None}
+    history = {"version": 2, "coords_corrections": {"name": []}}
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(
+        db_load_history=lambda db, clinic_id: history,
+        db_clinic_name_to_id=lambda db, name: "cl1",
+        log=logs.append,
+    )
+
+    assert checker.check(ocr_json, structured, "/tmp/x.db") == history
+    assert logs
+
+
+def test_reference_does_not_modify_templates_or_history(temp_db):
+    from app.db import get_db_connection, insert_template_history, upsert_clinic, upsert_template
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    upsert_clinic(temp_db, "clinic-1", "X")
+    upsert_template(temp_db, "tmpl-1", "clinic-1", version=1, coords_corrections={"name": "v1"})
+    insert_template_history(temp_db, "history-1", "tmpl-1", "clinic-1", 1, {"name": "v1"}, None)
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110)]
+    structured = {"name": "山田", "clinic": "X", "amount": None, "date": None}
+
+    with get_db_connection(temp_db) as conn:
+        before = conn.execute("SELECT id, coords_corrections FROM templates").fetchall()
+        history_before = conn.execute("SELECT id, coords_corrections FROM template_history").fetchall()
+
+    checker = TemplateHistoryReferenceChecker()
+    checker.check(entries, structured, temp_db)
+
+    with get_db_connection(temp_db) as conn:
+        after = conn.execute("SELECT id, coords_corrections FROM templates").fetchall()
+        history_after = conn.execute("SELECT id, coords_corrections FROM template_history").fetchall()
+
+    assert after == before
+    assert history_after == history_before
+
+
+def test_receipt_processing_service_calls_reference_checker(tmp_path):
+    from app.structural_parser import ReceiptProcessingService
+
+    class _Loader:
+        def load(self, path):
+            return [_entry("山田", 10, 20), _entry("様", 100, 110)]
+
+    class _Extractor:
+        def extract(self, ocr_json):
+            return {"name": "山田", "clinic": "X", "amount": None, "date": None}
+
+    class _Normalizer:
+        def normalize(self, extracted, ocr_json):
+            return extracted
+
+    class _Repository:
+        db_path = tmp_path / "test.db"
+
+        def save(self, *args, **kwargs):
+            return None
+
+    class _Writer:
+        def write(self, *args, **kwargs):
+            return None
+
+    class _Checker:
+        def __init__(self):
+            self.calls = []
+
+        def check(self, ocr_json, structured, db_path):
+            self.calls.append((ocr_json, structured, db_path))
+            return None
+
+    checker = _Checker()
+    service = ReceiptProcessingService(
+        extractor=_Extractor(),
+        normalizer=_Normalizer(),
+        repository=_Repository(),
+        writer=_Writer(),
+        loader=_Loader(),
+        reference_checker=checker,
+    )
+
+    service.process(tmp_path / "raw.json", tmp_path)
+
+    assert len(checker.calls) == 1
+    assert checker.calls[0][1]["name"] == "山田"
+    assert checker.calls[0][2] == tmp_path / "test.db"
