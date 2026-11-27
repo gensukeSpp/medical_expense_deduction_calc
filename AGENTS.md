@@ -50,6 +50,7 @@ Phase 1（読み込み、抽出、修正、キャッシュ）のみを実装。�
 │   │   ├── template_admin_service.py     # テンプレート管理・coord_basis 手動切替 [Issue #42]
 │   │   ├── receipt_list_service.py       # 月別一覧の文脈構築・補填額保存 [Issue #54]
 │   │   ├── watch_controller.py           # Web UI からの watch 操作 (Issue #56)
+│   │   ├── template_history_reference.py # template_history 参照判定・表示 [Issue #64]
 │   │
 │   └── web/                   # Web UI (FastAPI + Jinja2)
 │       ├── server.py          # FastAPI アプリ作成
@@ -294,6 +295,8 @@ refactor #<issue>: <description>
   - OCR 前処理・出力ファイル命名: `.hermes/rules/ocr-preprocessing.md`
   - 座標正規化・date anchor・DB coord_basis: `.hermes/rules/coordinate-normalization.md`
   - 月別一覧・合計計算（行単位の補填控除）: `.hermes/rules/monthly-list-calculation.md`
+  - template_history 参照判定・相当数: `.hermes/rules/template-history-reference.md`
+  - template_history 参照判定仕様: `specs/template-history-reference-spec.md`
   - 重要な設計判断: `.hermes/rules/design-decisions.md`
 
 <!-- code-review-graph MCP tools -->
