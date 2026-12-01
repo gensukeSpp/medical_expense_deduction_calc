@@ -91,23 +91,6 @@ def _find_label_ys(
     return candidates
 
 
-def find_label_y(
-    ocr_entries: Sequence[Mapping[str, Any]],
-    label_texts: Sequence[str],
-    value_y: Optional[float] = None,
-) -> Optional[float]:
-    """ラベル文字列を含む OCR entry の y 中心を返す。
-
-    ``value_y`` を指定した場合は、その値に最も近いラベルを優先する。
-    """
-    candidates = _find_label_ys(ocr_entries, label_texts)
-    if not candidates:
-        return None
-    if value_y is None:
-        return min(candidates)
-    return min(candidates, key=lambda label_y: (abs(label_y - value_y), label_y))
-
-
 def _find_value_ys(
     ocr_entries: Sequence[Mapping[str, Any]],
     value_text: str,
@@ -159,16 +142,6 @@ def _find_value_ys(
     return candidates
 
 
-def find_value_y(ocr_entries: Sequence[Mapping[str, Any]], value_text: str) -> Optional[float]:
-    """抽出値と一致する OCR entry の y 中心を返す。
-
-    文字列は正規化後に完全一致する。数値の金額は ``3,800`` と ``3,800円`` の
-    表記差を吸収するため、金額として解釈した値が一致することも確認する。
-    """
-    candidates = _find_value_ys(ocr_entries, value_text)
-    return candidates[0] if candidates else None
-
-
 def _field_anomaly(
     value: Any,
     ocr_entries: Sequence[Mapping[str, Any]],
@@ -178,10 +151,7 @@ def _field_anomaly(
     is_amount: bool,
 ) -> bool:
     """単一フィールドが異常かを判定する。"""
-    if is_amount:
-        if value is None or str(value).strip() == "":
-            return True
-    elif value is None or str(value).strip() == "":
+    if value is None or str(value).strip() == "":
         return True
 
     value_ys = _find_value_ys(ocr_entries, str(value), allow_substring=not is_amount)

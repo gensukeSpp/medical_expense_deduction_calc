@@ -43,17 +43,38 @@ def test_is_far_boundary():
 
 
 def test_find_label_y_sama():
-    from app.services.template_history_reference import find_label_y
+    """「様」ラベル box が検出され、name 値との y 乖離判定が行われる。
 
-    entries = [_entry("山田太郎", 100, 110), _entry("様", 100, 110), _entry("合計", 10, 20)]
-    assert find_label_y(entries, ("様", "氏名")) == 105
+    name 値が「様」ラベルから離れている場合は異常とみなす。ラベルが認識されない
+    場合は「ラベルなし」で異常にならないため、判定結果でラベル検出を確認できる。
+    """
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田太郎", "clinic": "X", "amount": 3800, "date": None}
+    entries = [
+        _entry("山田太郎", 100, 110),
+        _entry("様", 10, 20),
+        _entry("合計", 10, 20),
+        _entry("3,800円", 105, 115),
+    ]
+    assert evaluate_extraction(entries, structured)["name"] is True
 
 
 def test_find_value_y_matched():
-    from app.services.template_history_reference import find_value_y
+    """金額の表記差（``3,800円`` vs ``3800``）を吸収して値 box を同定する。
 
-    entries = [_entry("3,800円", 15, 25), _entry("合計", 10, 20)]
-    assert find_value_y(entries, "3,800円") == 20
+    値 box が同定できなければ異常になるため、判定結果で同定の成否を確認できる。
+    """
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [
+        _entry("山田", 100, 110),
+        _entry("様", 100, 110),
+        _entry("合計", 10, 20),
+        _entry("3,800円", 15, 25),
+    ]
+    assert evaluate_extraction(entries, structured)["amount"] is False
 
 
 def test_value_empty_is_anomaly():
@@ -147,14 +168,23 @@ def test_amount_does_not_use_substring_match():
 
 
 def test_label_variants_are_recognized():
-    from app.services.template_history_reference import find_label_y
+    """「学様」「保険合計」のような結合・複合 box もラベルとして認識する。
 
+    値 box から離れた位置にあるラベル box が認識されれば y 乖離判定が行われ、
+    異常とみなす。認識されない場合は「ラベルなし」として異常にならないため、
+    判定結果の差でラベル認識を確認できる。
+    """
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "相原学", "clinic": "X", "amount": 3800, "date": None}
     entries = [
-        _entry("学様", 100, 110),
+        _entry("相原学", 100, 110),
+        _entry("学様", 10, 20),
+        _entry("3,800円", 100, 110),
         _entry("保険合計", 10, 20),
     ]
-    assert find_label_y(entries, ("様", "氏名")) == 105
-    assert find_label_y(entries, ("合計",)) == 15
+    res = evaluate_extraction(entries, structured)
+    assert res == {"name": True, "amount": True}
 
 
 def test_rotated_box_uses_all_points_for_center_and_span():
