@@ -51,12 +51,35 @@ def extract_name_from_lines(lines: List[str]) -> Optional[str]:
     return None
 
 
+_CLINIC_NAME_RE = re.compile(r"クリニック|医院|診療所|薬局|調剤|clinic")
+
+
 def extract_clinic_from_lines(lines: List[str]) -> Optional[str]:
     # clinic heuristic: look for lines containing クリニック|医院|診療所|薬局|調剤
     for line in lines:
-        if re.search(r"クリニック|医院|診療所|薬局|調剤|clinic", line):
+        if _CLINIC_NAME_RE.search(line):
             return line.strip()
     return None
+
+
+def extract_clinic_candidates(
+    ocr_entries: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """クリニック / 調剤薬局名の候補（OCR 順）を name+box で返す (Issue #65)。
+
+    既存 extract_clinic_from_lines のキーワード判定をエントリ単位（box 付き）で
+    行う。box はテンプレート coords_corrections との近接判定に使うため、box の無い
+    エントリは候補から除外する。
+    """
+    out: List[Dict[str, Any]] = []
+    for entry in ocr_entries or []:
+        text = entry.get("text", "")
+        box = entry.get("box")
+        if not text or not box:
+            continue
+        if _CLINIC_NAME_RE.search(text):
+            out.append({"name": str(text).strip(), "box": box})
+    return out
 
 
 def extract_amount_from_text(text: str) -> Optional[int]:
