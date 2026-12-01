@@ -102,7 +102,8 @@ the existing database update path instead.
 - Prefer the service/repository boundary already in `app/services/` and `app/db.py` instead of embedding DB logic in the web UI or parser layer.
 - Keep CLI behavior centralized in `app/args.py`; when adding options, follow the existing `--watch`, `--input-json`, `--serve`, and `--db-path` patterns.
 - `docs/schema.sql` is the source of truth for SQLite structure; implement schema evolution through the idempotent migrations in `app/db_migrations.py`.
-- Keep SQLite foreign-key enforcement enabled. Migrations must be idempotent and must preserve the existing database file when tests or Web uploads use SQLite.
+- When changing schema, update `docs/schema.sql` and `app/db_migrations.py` together. Keep SQLite foreign-key enforcement enabled,
+  make migrations idempotent, and preserve the existing database file in tests and Web uploads.
 - Keep output naming stable: `{stem}_{mtime}-raw_data.json`,
   `{stem}_{mtime}-raw_data.preprocessed.json`, and
   `{stem}_{mtime}-structured_data.json`. Raw JSON and structured JSON have different
@@ -133,6 +134,29 @@ the existing database update path instead.
   - `.hermes/rules/monthly-list-calculation.md`: monthly list filtering and compensation-based contribution calculations
   - `.hermes/rules/design-decisions.md`: cross-cutting compatibility decisions
 - Prefer targeted validation (`uv run pytest tests/...` or `uv run pytest -k <pattern>`) before broader runs.
+
+## Where to start for focused changes
+
+- CLI/watch/UI entry behavior: `main.py`, `app/args.py`, `app/watcher.py`, `app/web/server.py`
+- OCR and preprocessing: `app/ocr_pipeline.py`, `app/image_preprocessing.py`, `app/image_resize.py`
+- Coordinates and date anchors: `app/coord_normalizer.py`, `app/date_anchor.py`, `app/coord_search.py`
+- Extraction and normalization: `app/structural_parser.py`, `app/llm_extractor.py`, `app/normalization.py`
+- Persistence and migrations: `app/db.py`, `app/db_migrations.py`, `docs/schema.sql`
+- Web receipt and template updates: `app/services/receipt_*`, `app/services/template_admin_service.py`,
+  `app/services/ocr_coordinate_service.py`, `app/services/template_history_reference.py`
+- Monthly list: `app/calc.py`, `app/services/receipt_list_service.py`, `app/web/templates/list*.html`
+
+Use these focused test selectors for the corresponding behavior:
+
+```bash
+uv run pytest tests/test_normalization.py -v
+uv run pytest tests/test_coord_normalizer.py tests/test_date_anchor.py tests/test_date_anchor_branches.py -q
+uv run pytest tests/test_image_preprocessing.py tests/test_ocr_pipeline.py -q
+uv run pytest tests/test_web.py tests/test_watch_controller.py tests/test_watcher_integration.py -q
+uv run pytest tests/test_calc.py tests/test_migrations.py tests/test_db.py -q
+uv run pytest tests/test_normalization.py::test_parse_amount_numeric -v
+uv run pytest -k "test_parse" -v
+```
 
 ## Project-specific notes
 
