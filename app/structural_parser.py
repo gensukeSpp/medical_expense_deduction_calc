@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional, Protocol
 
 from app.input import read_json
 from app.llm_extractor import get_llm_client
@@ -25,6 +25,19 @@ from app.coord_search import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class TemplateHistoryReferenceCheckerProtocol(Protocol):
+    """template_history 参照判定チェッカーの利用側プロトコル。"""
+
+    def check(
+        self,
+        ocr_json: Any,
+        structured: Dict[str, Any],
+        db_path: Optional[Path | str],
+    ) -> Optional[Dict[str, Any]]:
+        """判定結果を返す。"""
+
 
 # Default pixel proximity threshold for coordinate-based template matching.
 DEFAULT_PROXIMITY_THRESHOLD: float = 50.0
@@ -57,7 +70,7 @@ class ExtractionService:
         return extracted
 
     @staticmethod
-    def _get_ocr_entries(ocr_json: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def get_ocr_entries(ocr_json: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Extract OCR entries from various OCR JSON formats.
 
         Supports list format (OCR pipeline output) and dict format
@@ -120,7 +133,7 @@ class ExtractionService:
             # Step 3: 座標レイアウトマッチング
             if not template:
                 try:
-                    ocr_entries = self._get_ocr_entries(ocr_json)
+                    ocr_entries = self.get_ocr_entries(ocr_json)
                     if ocr_entries:
                         all_templates = get_all_templates_with_names(self.db_path)
                         # date 基準の template は topmost 基準の raw に照合できないため、
@@ -155,7 +168,7 @@ class ExtractionService:
                 if coord_basis != "date":
                     coords = template.get("coords_corrections")
                     if coords:
-                        ocr_entries = self._get_ocr_entries(ocr_json)
+                        ocr_entries = self.get_ocr_entries(ocr_json)
                         if ocr_entries:
                             proximity_texts = search_fields_by_proximity(
                                 ocr_entries,
@@ -239,12 +252,14 @@ class ReceiptProcessingService:
         repository: ReceiptRepository,
         writer: OutputWriter,
         loader: OCRResultLoader,
+        reference_checker: Optional[TemplateHistoryReferenceCheckerProtocol] = None,
     ):
         self.extractor = extractor
         self.normalizer = normalizer
         self.repository = repository
         self.writer = writer
         self.loader = loader
+        self.reference_checker = reference_checker
 
     def process(self, input_path: Path | str, output_dir: Path | str) -> Optional[Dict[str, Any]]:
         input_path = Path(input_path)
@@ -270,6 +285,18 @@ class ReceiptProcessingService:
         except Exception as e:
             append_error(output_dir, str(input_path), str(e), "normalization", {"extracted": extracted})
             structured = extracted
+
+        # 3.5 template_history 参照判定（Issue #64）
+        # 表示のみ。DB パスなし、異常なし、クリニック/履歴不一致の場合は何もしない。
+        try:
+            checker = self.reference_checker
+            if checker is None:
+                from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+                checker = TemplateHistoryReferenceChecker()
+            checker.check(ocr_json, structured, self.repository.db_path)
+        except Exception:
+            logger.exception("template_history reference check failed for %s", input_path)
 
         # 4. Write Output
         try:
