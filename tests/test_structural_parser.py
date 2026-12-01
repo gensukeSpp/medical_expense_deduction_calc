@@ -531,3 +531,125 @@ class TestHybridTemplateMatching:
         # ここでは clinic 名が "ABCクリニック" に上書きされていないことで layout マッチが
         # 発生していないことを確認する）
         assert result["clinic"] != "ABCクリニック"
+
+
+class TestSelectClinicByTemplate:
+    """Issue #65: coords_corrections テンプレートによる clinic 候補の選択。"""
+
+    @staticmethod
+    def _seed_pharmacy(temp_db: Path, clinic_box, *, coord_basis="topmost") -> str:
+        from app.db import get_or_create_clinic, upsert_template
+
+        clinic_id = get_or_create_clinic(temp_db, "なの花薬局札幌二十四軒店")
+        upsert_template(
+            temp_db,
+            str(uuid.uuid4()),
+            clinic_id,
+            version=1,
+            coords_corrections={"clinic": clinic_box},
+        )
+        if coord_basis != "topmost":
+            from app.db import get_db_connection
+
+            with get_db_connection(temp_db) as conn:
+                conn.execute(
+                    "UPDATE templates SET coord_basis = ? WHERE clinic_id = ?",
+                    (coord_basis, clinic_id),
+                )
+        return clinic_id
+
+    @staticmethod
+    def _candidates():
+        return [
+            {"name": "しんかメンタルクリニック", "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
+            {"name": "なの花薬局札幌二十四軒店", "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
+        ]
+
+    def test_prefers_matching_template_candidate(self, temp_db):
+        from app.structural_parser import select_clinic_by_template
+
+        self._seed_pharmacy(temp_db, [[20, 944], [527, 940], [527, 977], [20, 981]])
+        sel = select_clinic_by_template(self._candidates(), temp_db)
+        assert sel is not None
+        assert sel["name"] == "なの花薬局札幌二十四軒店"
+
+    def test_skips_candidate_with_far_template(self, temp_db):
+        from app.structural_parser import select_clinic_by_template
+
+        # テンプレート clinic box が候補から大きく離れている（レシート外）
+        self._seed_pharmacy(temp_db, [[0, 9999], [10, 9999], [10, 10010], [0, 10010]])
+        sel = select_clinic_by_template(self._candidates(), temp_db)
+        assert sel is None
+
+    def test_none_when_no_db_template(self, temp_db):
+        from app.structural_parser import select_clinic_by_template
+
+        assert select_clinic_by_template(self._candidates(), temp_db) is None
+
+    def test_skips_date_basis_template(self, temp_db):
+        from app.structural_parser import select_clinic_by_template
+
+        self._seed_pharmacy(temp_db, [[20, 944], [527, 940], [527, 977], [20, 981]], coord_basis="date")
+        sel = select_clinic_by_template(self._candidates(), temp_db)
+        assert sel is None
+
+    def test_clinic_receipt_picks_matching_template_candidate(self, temp_output_dir, temp_db):
+        """Issue #65: 調剤薬局レシートで mock が医療機関名を返しても、テンプレート
+        clinic 候補（薬局名）が採用される。レイアウトマッチ（Step3）では落ちるよう
+        amount をレシート外座標にして区別する。"""
+        from app.db import get_or_create_clinic, upsert_template
+
+        cid = get_or_create_clinic(temp_db, "なの花薬局札幌二十四軒店")
+        upsert_template(
+            temp_db,
+            str(uuid.uuid4()),
+            cid,
+            version=1,
+            coords_corrections={
+                "clinic": [[20, 944], [527, 940], [527, 977], [20, 981]],
+                "amount": [[0, 9999], [10, 9999], [10, 10010], [0, 10010]],  # レイアウト rate を 0.5 に下げる
+            },
+        )
+        ocr = [
+            {"text": "相原 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
+            {
+                "text": "しんかメンタルクリニック",
+                "confidence": 0.95,
+                "box": [[19, 169], [456, 172], [456, 206], [19, 203]],
+            },
+            {"text": "調剂日：2026/09/02", "confidence": 0.90, "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
+            {"text": "￥1,450", "confidence": 0.90, "box": [[492, 677], [691, 682], [689, 717], [547, 710]]},
+            {
+                "text": "なの花薬局札幌二十四軒店",
+                "confidence": 0.97,
+                "box": [[11, 959], [474, 951], [474, 988], [11, 996]],
+            },
+        ]
+        raw_path = temp_output_dir / "pharmacy-receipt.json"
+        write_json_atomic(raw_path, ocr)
+        result = process_input_json(raw_path, model="mock", output_dir=temp_output_dir, db_path=temp_db)
+        assert result is not None
+        assert result["clinic"] == "なの花薬局札幌二十四軒店"
+
+    def test_clinic_candidate_selection_no_template_keeps_first(self, temp_output_dir, temp_db):
+        """Issue #65: DB テンプレートが無ければ最初の候補（医療機関名）のまま（後方互換）。"""
+        ocr = [
+            {"text": "相原 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
+            {
+                "text": "しんかメンタルクリニック",
+                "confidence": 0.95,
+                "box": [[19, 169], [456, 172], [456, 206], [19, 203]],
+            },
+            {"text": "調剂日：2026/09/02", "confidence": 0.90, "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
+            {"text": "￥1,450", "confidence": 0.90, "box": [[492, 677], [691, 682], [689, 717], [547, 710]]},
+            {
+                "text": "なの花薬局札幌二十四軒店",
+                "confidence": 0.97,
+                "box": [[11, 959], [474, 951], [474, 988], [11, 996]],
+            },
+        ]
+        raw_path = temp_output_dir / "pharmacy-no-template.json"
+        write_json_atomic(raw_path, ocr)
+        result = process_input_json(raw_path, model="mock", output_dir=temp_output_dir, db_path=temp_db)
+        assert result is not None
+        assert result["clinic"] == "しんかメンタルクリニック"
