@@ -24,6 +24,27 @@ def get_db_connection(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def get_read_only_db_connection(db_path: str | Path) -> Optional[sqlite3.Connection]:
+    """Open an existing SQLite database through a read-only URI connection.
+
+    Returns None without creating the file or its parent directory when the
+    database path is missing or cannot be opened.
+    """
+    db_path = Path(db_path).expanduser()
+    if not db_path.is_file():
+        return None
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.OperationalError:
+        return None
+
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
 def insert_receipt(
     db_path: str | Path,
     receipt_id: str,
@@ -131,7 +152,9 @@ def get_clinic_by_name(db_path: str | Path, name: str) -> Optional[Dict[str, Any
     Returns:
         Optional[Dict[str, Any]]: The clinic row as a dict, or None if not found.
     """
-    conn = get_db_connection(db_path)
+    conn = get_read_only_db_connection(db_path)
+    if conn is None:
+        return None
     try:
         cursor = conn.execute(
             "SELECT id, name, created_at FROM clinics WHERE name = ?",
@@ -477,7 +500,7 @@ def get_latest_template_by_clinic(db_path: str | Path, clinic_id: str) -> Option
 
 
 def get_latest_template_history_by_clinic(db_path: str | Path, clinic_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieve the latest (highest version) template_history row for a clinic.
+    """Retrieve the latest template_history row for a clinic only if it is valid.
 
     Args:
         db_path: Path to the SQLite database.
@@ -485,9 +508,11 @@ def get_latest_template_history_by_clinic(db_path: str | Path, clinic_id: str) -
 
     Returns:
         Optional[Dict[str, Any]]: Row as a dict with coords_corrections decoded,
-        or None if no history exists.
+        or None if no history exists or the latest row is not usable.
     """
-    conn = get_db_connection(db_path)
+    conn = get_read_only_db_connection(db_path)
+    if conn is None:
+        return None
     try:
         cursor = conn.execute(
             """
@@ -495,9 +520,6 @@ def get_latest_template_history_by_clinic(db_path: str | Path, clinic_id: str) -
                    changed_fields, change_reason, receipt_id, created_at
             FROM template_history
             WHERE clinic_id = ?
-              AND version >= 1
-              AND coords_corrections IS NOT NULL
-              AND coords_corrections != '{}'
             ORDER BY version DESC, created_at DESC, rowid DESC
             LIMIT 1
             """,
@@ -508,8 +530,17 @@ def get_latest_template_history_by_clinic(db_path: str | Path, clinic_id: str) -
             return None
 
         result = dict(row)
-        if result["coords_corrections"]:
-            result["coords_corrections"] = json.loads(result["coords_corrections"])
+        if result["version"] < 1 or not result["coords_corrections"]:
+            return None
+
+        try:
+            coords_corrections = json.loads(result["coords_corrections"])
+        except (json.JSONDecodeError, TypeError):
+            return None
+
+        if not isinstance(coords_corrections, (dict, list)) or not coords_corrections:
+            return None
+        result["coords_corrections"] = coords_corrections
         if result["changed_fields"]:
             result["changed_fields"] = json.loads(result["changed_fields"])
         return result

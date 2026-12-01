@@ -108,8 +108,18 @@ def find_label_y(
     return min(candidates, key=lambda label_y: (abs(label_y - value_y), label_y))
 
 
-def _find_value_ys(ocr_entries: Sequence[Mapping[str, Any]], value_text: str) -> list[float]:
-    """抽出値と一致する OCR entry の y 中心一覧を返す。"""
+def _find_value_ys(
+    ocr_entries: Sequence[Mapping[str, Any]],
+    value_text: str,
+    allow_substring: bool = False,
+) -> list[float]:
+    """抽出値と一致する OCR entry の y 中心一覧を返す。
+
+    ``allow_substring`` が True の場合、正規化後の box テキストが抽出値を含む
+    場合も値 box とみなす（例: 「山田太郎様」のように敬称が結合した box）。
+    金額には適用しない（表記差の吸収は parse_amount 経由の数値照合が担い、
+    文字列包含は ``1450`` と ``14500`` の誤一致を招く）。
+    """
     if not value_text:
         return []
     normalized_value = _normalize(str(value_text))
@@ -131,7 +141,10 @@ def _find_value_ys(ocr_entries: Sequence[Mapping[str, Any]], value_text: str) ->
     candidates: list[float] = []
     for entry in ocr_entries:
         entry_text = str(entry.get("text", ""))
-        matched = _normalize(entry_text) == normalized_value
+        normalized_entry = _normalize(entry_text)
+        matched = normalized_entry == normalized_value
+        if not matched and allow_substring:
+            matched = normalized_value in normalized_entry
         if not matched and numeric_value is not None:
             try:
                 from app.normalization import parse_amount
@@ -171,7 +184,7 @@ def _field_anomaly(
     elif value is None or str(value).strip() == "":
         return True
 
-    value_ys = _find_value_ys(ocr_entries, str(value))
+    value_ys = _find_value_ys(ocr_entries, str(value), allow_substring=not is_amount)
     if not value_ys:
         return True
 

@@ -23,9 +23,11 @@ structured data の `name` / `amount` 抽出値が壊れている可能性を OC
 
 - `ReceiptProcessingService.process()` の normalize 直後（出力 write 前）で判定する。
 - 異常なし、またはクリニック名を完全一致で `clinic_id` へ解決できない場合は表示しない。
-- `clinic_id` に `template_history` が存在しない場合も表示しない。version 0 または
-  `coords_corrections` が空の履歴は参照候補にしない。
-- 該当する場合は最新 version の `coords_corrections` を INFO ログへ表示する。
+- `clinic_id` に `template_history` が存在しない場合も表示しない。`version >= 1` かつ
+  `coords_corrections` が空でない有効な JSON の最新行だけを採用する。
+- 最新行が version 0 / coords 空・NULL・不正 JSON の場合、古い版へフォールバックせず表示しない。
+- 履歴参照とクリニック名参照は `mode=ro` 接続を使用する。存在しない DB パスは作成せず、
+  参照不能として扱う。接続には `PRAGMA query_only=ON` を併用する。
 
 ## スコープ
 

@@ -96,6 +96,56 @@ def test_missing_label_is_not_anomaly_when_value_is_found():
     assert evaluate_extraction(entries, structured) == {"name": False, "amount": False}
 
 
+def test_substring_box_is_matched_for_name():
+    """敬称結合 box（例: 「学様」）でも name の値 box を同定する。
+
+    実データ IMG_20260929_104357 で OCR が「学様」を 1 box で返すケースの
+    偽陽性（値 box 不在扱い）を防ぐ（PR #68 レビュー 低-4）。
+    """
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "学", "clinic": "X", "amount": 3800, "date": None}
+    entries = [
+        _entry("相原", 80, 86),
+        _entry("学様", 84, 92),
+        _entry("合計", 10, 20),
+        _entry("3,800円", 15, 25),
+    ]
+    assert evaluate_extraction(entries, structured)["name"] is False
+
+
+def test_substring_value_far_from_label_is_anomaly():
+    """包含一致した box がラベルから遠い場合は異常のまま。"""
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 3800, "date": None}
+    entries = [
+        _entry("山田太郎", 10, 20),
+        _entry("様", 100, 110),
+        _entry("合計", 10, 20),
+        _entry("3,800円", 15, 25),
+    ]
+    assert evaluate_extraction(entries, structured)["name"] is True
+
+
+def test_amount_does_not_use_substring_match():
+    """金額は文字列包含で照合しない（数値照合のみ）。
+
+    ``1450`` が ``14500`` box に包含一致すると誤同定するため、金額の
+    表記差吸収は parse_amount 経由の数値照合に限定する。
+    """
+    from app.services.template_history_reference import evaluate_extraction
+
+    structured = {"name": "山田", "clinic": "X", "amount": 1450, "date": None}
+    entries = [
+        _entry("山田", 100, 110),
+        _entry("様", 100, 110),
+        _entry("合計", 10, 20),
+        _entry("14500", 15, 25),
+    ]
+    assert evaluate_extraction(entries, structured)["amount"] is True
+
+
 def test_label_variants_are_recognized():
     from app.services.template_history_reference import find_label_y
 
