@@ -102,6 +102,18 @@ class TestResolveDateAnchor:
         ]
         assert resolve_date_anchor(entries, "2026-01-15", template_date_box=template) is None
 
+    def test_duplicate_unique_by_proximity_boundary_epsilon(self):
+        # Issue #67: 2 候補のうち 1 つが中心距離 50.0000005（50px をわずかに超える）→ epsilon で採用
+        box_a = [[0, 0], [20, 0], [20, 10], [0, 10]]  # 中心 (10, 5) → 距離 ~81.4 > 50 で圏外
+        box_b = [[50, 110.0000005], [80, 110.0000005], [80, 120.0000005], [50, 120.0000005]]  # 中心 (65, 115.0000005)
+        template = [[50, 60], [80, 60], [80, 70], [50, 70]]  # 中心 (65, 65) → box_b との距離 50.0000005
+        entries = [
+            {"text": "2026/01/15", "box": box_a},
+            {"text": "2026/01/15", "box": box_b},
+        ]
+        result = resolve_date_anchor(entries, "2026-01-15", template_date_box=template)
+        assert result == box_b
+
     def test_duplicate_date_basis_picks_by_layout(self):
         # date 基準テンプレート（date box 原点）で 2 候補のうち、name/clinic/amount との
         # レイアウト整合が良い候補（調剤日）が選ばれる（ハイポテーシス検証）。
