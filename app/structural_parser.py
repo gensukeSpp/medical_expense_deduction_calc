@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import math
 import uuid
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from app.input import read_json
-from app.llm_extractor import get_llm_client
+from app.llm_extractor import get_llm_client, extract_clinic_candidates
 from app.normalization import normalize_extracted
 from app.output import write_json_atomic
 from app.error_logging import append_error
@@ -110,7 +111,24 @@ class ExtractionService:
             template = None
             matched_clinic_name: Optional[str] = None
 
-            if clinic:
+            # Step 0 (Issue #65): clinic 候補を DB テンプレート coords_corrections で絞る。
+            # 調剤薬局レシートは処方元クリニック名と薬局名の複数候補を持ち、mock 抽出は
+            # 最初の候補（医療機関名）を返すことがある。テンプレートと近接する候補があれば
+            # それを採用する（案D: テンプレート適用層 / 案A: テンプレート無し候補はスキップ）。
+            # Step2/Step3 と同様に例外を隔離し、Step0 の障害が従来チェーン
+            # （テキスト類似度・layout マッチング）に波及しないようにする。
+            if not template and self.db_path and clinic_name:
+                try:
+                    candidates = extract_clinic_candidates(self.get_ocr_entries(ocr_json))
+                    selected = select_clinic_by_template(candidates, self.db_path)
+                    if selected:
+                        clinic = selected["clinic"]
+                        template = selected["template"]
+                        matched_clinic_name = selected["name"]
+                except Exception as e:
+                    logger.warning("Clinic candidate selection failed: %s", e)
+
+            if not template and clinic:
                 template = get_latest_template_by_clinic(self.db_path, clinic["id"])
                 matched_clinic_name = clinic_name
 
@@ -345,3 +363,62 @@ def process_input_json(
         extractor=extractor, normalizer=normalizer, repository=repository, writer=writer, loader=loader
     )
     return service.process(input_path, output_dir)
+
+
+def _box_center(box: List[List[int]]) -> Optional[Tuple[float, float]]:
+    """4 点 box の中心（box[0] と box[2] の中点）。coord_search と同じ基準。"""
+    if not box or len(box) < 2:
+        return None
+    try:
+        return ((box[0][0] + box[2][0]) / 2.0, (box[0][1] + box[2][1]) / 2.0)
+    except (IndexError, TypeError):
+        return None
+
+
+def select_clinic_by_template(
+    candidates: List[Dict[str, Any]],
+    db_path: Path,
+    proximity_threshold: float = DEFAULT_PROXIMITY_THRESHOLD,
+) -> Optional[Dict[str, Any]]:
+    """OCR 順 clinic 候補のうち、DB テンプレート coords_corrections['clinic'] と
+    近接（中心距離 <= threshold）する初めの候補を選ぶ (Issue #65, 案D/案A)。
+
+    - テンプレートを持たない候補はスキップする（案A）。
+    - date 基準テンプレートは topmost の raw と照合不可のためスキップする（#40 と同様）。
+    - 全候補が不採用のときは None を返し、呼び出し側で最初の候補にフォールバックする。
+
+    Args:
+        candidates: extract_clinic_candidates の返り値（OCR 順の name+box）。
+        db_path: DB パス。
+        proximity_threshold: 近接判定の中心距離（px）。
+
+    Returns:
+        {'name', 'clinic', 'template'}。該当なしなら None。
+    """
+    if not candidates or db_path is None:
+        return None
+    clinics = get_all_clinics(db_path)
+    for cand in candidates:
+        name = cand["name"]
+        clinic = get_clinic_by_name(db_path, name)
+        if clinic is None:
+            clinic = find_clinic_by_text_similarity(name, clinics)
+        if clinic is None:
+            continue  # DB データなし → スキップ（案A）
+        template = get_latest_template_by_clinic(db_path, clinic["id"])
+        if not template:
+            continue
+        if (template.get("coord_basis") or "topmost") != "topmost":
+            continue  # date 基準は照合不可
+        coords = template.get("coords_corrections") or {}
+        clinic_box = coords.get("clinic")
+        cand_box = cand.get("box")
+        if clinic_box is None or cand_box is None:
+            continue
+        t_center = _box_center(clinic_box)
+        c_center = _box_center(cand_box)
+        if t_center is None or c_center is None:
+            continue
+        if math.dist(t_center, c_center) <= proximity_threshold:
+            return {"name": name, "clinic": clinic, "template": template}
+    return None
