@@ -593,6 +593,17 @@ class TestSelectClinicByTemplate:
         sel = select_clinic_by_template(self._candidates(), temp_db)
         assert sel is None
 
+    def test_boundary_distance_within_epsilon_adopts_candidate(self, temp_db):
+        """Issue #67: 中心距離が 50px をわずかに超える候補も epsilon で採用される。"""
+        from app.structural_parser import select_clinic_by_template
+
+        # テンプレート clinic box 中心 (242.5, 923.4999995) と候補 box 中心 (242.5, 973.5)
+        # の距離 = 50.0000005（50.0 < d <= 50.0 + 1e-6）
+        self._seed_pharmacy(temp_db, [[-8, 908.0], [493, 908.0], [493, 938.999999], [-8, 938.999999]])
+        sel = select_clinic_by_template(self._candidates(), temp_db)
+        assert sel is not None
+        assert sel["name"] == "なの花薬局札幌二十四軒店"
+
     def test_clinic_receipt_picks_matching_template_candidate(self, temp_output_dir, temp_db):
         """Issue #65: 調剤薬局レシートで mock が医療機関名を返しても、テンプレート
         clinic 候補（薬局名）が採用される。レイアウトマッチ（Step3）では落ちるよう

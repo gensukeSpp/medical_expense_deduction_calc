@@ -128,7 +128,7 @@ def resolve_date_anchor(
     Returns:
         The adopted anchor box (4-point polygon) or None.
     """
-    from app.coord_search import _calculate_box_center
+    from app.coord_search import _calculate_box_center, PROXIMITY_EPSILON
 
     candidates = find_date_candidates(ocr_entries, structured_date)
     if not candidates or template_date_box is None:
@@ -152,7 +152,7 @@ def resolve_date_anchor(
                 continue
             distance = ((center[0] - target_center[0]) ** 2 + (center[1] - target_center[1]) ** 2) ** 0.5
             scored.append((distance, box))
-        within = [box for distance, box in scored if distance <= proximity_threshold]
+        within = [box for distance, box in scored if distance <= proximity_threshold + PROXIMITY_EPSILON]
         return within[0] if len(within) == 1 else None
 
     # 'date' basis: use layout consistency against the full template coords.
@@ -196,7 +196,7 @@ def _resolve_date_basis_candidate(
     Returns:
         The adopted anchor box, or None when undecidable.
     """
-    from app.coord_search import _calculate_box_center
+    from app.coord_search import _calculate_box_center, PROXIMITY_EPSILON
 
     if not template_coords:
         return None
@@ -232,7 +232,7 @@ def _resolve_date_basis_candidate(
             projected = (center[0] + top_left[0], center[1] + top_left[1])
             nearest = min(((rc[0] - projected[0]) ** 2 + (rc[1] - projected[1]) ** 2) ** 0.5 for rc in raw_centers)
             total_dist += nearest
-            if nearest > proximity_threshold:
+            if nearest > proximity_threshold + PROXIMITY_EPSILON:
                 outside += 1
         ranked.append(((outside, round(total_dist, 3)), box))
 

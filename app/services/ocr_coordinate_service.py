@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app.coord_search import search_by_proximity_multi
+from app.coord_search import search_by_proximity_multi, TEMPLATE_LEARN_PROXIMITY
 from app.error_logging import append_error
 from app.services.ocr_search_strategies import MultiBoxSubstringStrategy, TextSearchStrategy
 from app.services.receipt_database_repository import ReceiptDatabaseRepository
@@ -139,14 +139,23 @@ class OCRCoordinateService:
 
         template = self.repository.get_latest_template_by_clinic(clinic_id)
         if template and template.get("coords_corrections"):
-            proximity_results = search_by_proximity_multi(ocr_entries, template["coords_corrections"])
+            proximity_results = search_by_proximity_multi(
+                ocr_entries,
+                template["coords_corrections"],
+                threshold=TEMPLATE_LEARN_PROXIMITY,
+            )
             for field_name, match in proximity_results.items():
-                # 修正対象のフィールドに対してすでに検索戦略で新しい座標が見つかっている場合はスキップする
-                if field_name in field_queries and coord_results.get(field_name) is not None:
+                # Issue #66: テンプレート学習はユーザー修正対象フィールド (field_queries) に限定する。
+                # 未修正フィールドの coords を自動書き込みすると、別行 box を拾って
+                # テンプレートを汚染し、CLI 前方補正の誤上書きに波及する。
+                if field_name not in field_queries:
+                    continue
+                # 修正対象フィールドに対してすでに検索戦略で新しい座標が見つかっている場合はスキップする
+                if coord_results.get(field_name) is not None:
                     continue
                 if match and match.get("box"):
                     coord_results[field_name] = match["box"]
-                elif field_name not in coord_results:
+                else:
                     coord_results[field_name] = None
 
         return coord_results

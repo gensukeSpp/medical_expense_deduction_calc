@@ -42,6 +42,9 @@ uv run pytest tests/test_normalization.py::test_parse_amount_numeric -v
 uv run pytest tests/test_calc.py -q
 uv run pytest tests/test_web.py -q
 uv run pytest -k "test_parse" -v
+uv run python tasks/issue_4/run_e2e.py
+uv run pytest tests/test_migrations.py tests/test_db.py -q
+uv run pytest tests/test_template_history_reference.py tests/test_coordinate_service.py -q
 ```
 
 Format and lint checks:
@@ -163,3 +166,11 @@ uv run pytest -k "test_parse" -v
 - `README.md`, `AGENTS.md`, `GEMINI.md`, and `QWEN.md` all describe the same core design: OCR-first receipt processing with SQLite-backed persistence and a human review loop.
 - The app intentionally learns from user correction history to improve clinic-specific templates over time; changes around correction feedback, coordinate matching, and low-confidence handling should be treated as sensitive behavior.
 - This repo already includes web/browser tooling in `.mcp.json` (`playwright` plus `code-review-graph` / `better-code-review-graph`), so browser validation and code-relationship tracing are available when working on the FastAPI review UI or template logic.
+- Canonical repository-specific rules live in `.hermes/rules/`; consult them before changing CLI/watch behavior, OCR preprocessing, coordinate/date anchors, monthly-list calculations, or template-history display.
+- For feature specs, prefer the repository's feature-name convention under `specs/{feature}-spec.md`; implementation plans are commonly kept under `tasks/{issue}/`.
+
+## Browser validation
+
+- Use the Playwright MCP server for FastAPI/Jinja2 UI changes, especially `/`, `/list`, `/list/table`, `/admin/templates`, and watch-control interactions.
+- Start the app with `uv run main.py --serve --db-path data/db.sqlite3` and validate it at loopback only; the application rejects non-loopback hosts because it has no authentication.
+- Prefer browser checks for htmx behavior, form submissions, table refreshes, sorting, compensation updates, and month/name filtering.

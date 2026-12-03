@@ -517,3 +517,42 @@ class TestMatchTemplateByLayout:
         templates = [{"id": "tmpl-3", "clinic_id": "uuid-3", "clinic_name": "test", "version": 1}]
         result = match_template_by_layout(sample_ocr_layout, templates)
         assert result is None
+
+
+class TestProximityBoundaryEpsilon:
+    """Issue #67: 距離が閾値ちょうど付近（threshold < d <= threshold + eps）で miss しない。"""
+
+    @staticmethod
+    def _box_at_center(cx: float, cy: float, w: float = 100.0, h: float = 40.0) -> list:
+        return [
+            [cx - w / 2, cy - h / 2],
+            [cx + w / 2, cy - h / 2],
+            [cx + w / 2, cy + h / 2],
+            [cx - w / 2, cy + h / 2],
+        ]
+
+    def test_just_over_threshold_matches_with_epsilon(self):
+        # 中心距離 = 20.0000005（20.0 < d <= 20.0 + 1e-6）→ 一致する
+        target = self._box_at_center(0.0, 0.0)
+        entry = {"text": "境界", "confidence": 0.9, "box": self._box_at_center(0.0, 20.0000005)}
+        result = search_by_proximity([entry], target, threshold=20.0)
+        assert result is not None
+        assert result["text"] == "境界"
+
+    def test_beyond_epsilon_rejects(self):
+        # 中心距離 = 20.000002（> 20.0 + 1e-6）→ 不一致のまま
+        target = self._box_at_center(0.0, 0.0)
+        entry = {"text": "遠い", "confidence": 0.9, "box": self._box_at_center(0.0, 20.000002)}
+        result = search_by_proximity([entry], target, threshold=20.0)
+        assert result is None
+
+    def test_named_threshold_constants(self):
+        from app.coord_search import (
+            VALUE_READ_PROXIMITY,
+            TEMPLATE_LEARN_PROXIMITY,
+            PROXIMITY_EPSILON,
+        )
+
+        assert VALUE_READ_PROXIMITY == 50.0
+        assert TEMPLATE_LEARN_PROXIMITY == 20.0
+        assert PROXIMITY_EPSILON == 1e-6

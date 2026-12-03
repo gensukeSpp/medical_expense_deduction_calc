@@ -297,6 +297,7 @@ refactor #<issue>: <description>
   - 月別一覧・合計計算（行単位の補填控除）: `.hermes/rules/monthly-list-calculation.md`
   - template_history 参照判定・相当数: `.hermes/rules/template-history-reference.md`
   - template_history 参照判定仕様: `specs/template-history-reference-spec.md`
+  - proximity 閾値の目的別定数・epsilon・Web 書き込みスコープ: `specs/proximity-threshold-spec.md`
   - 重要な設計判断: `.hermes/rules/design-decisions.md`
 
 <!-- code-review-graph MCP tools -->
