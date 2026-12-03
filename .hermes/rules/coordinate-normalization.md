@@ -41,7 +41,9 @@ normalize_coordinates()          … topmost/leftmost 基準（従来・常に�
 
 | 項目 | 値 | 出典 |
 |------|-----|------|
-| proximity（候補絞り込み） | 50.0 px | `DEFAULT_PROXIMITY_THRESHOLD` / `resolve_date_anchor` |
+| proximity（値読み取り: 前方補正 / layout / date anchor / clinic 候補選択） | 50.0 px | `VALUE_READ_PROXIMITY`（`DEFAULT_PROXIMITY_THRESHOLD` はその参照） |
+| proximity（テンプレート学習: Web feedback 書き込み） | 20.0 px | `TEMPLATE_LEARN_PROXIMITY`（黙示デフォルトに依存しない） |
+| 距離判定の境界許容 | 1e-6 px | `PROXIMITY_EPSILON`（`distance <= threshold + eps`。Web 書き込みは修正対象フィールドのみ #66/#67） |
 | テキスト照合 | `parse_date()` ISO 一致 | 表記ゆれ（`/`・`年`・`−`・和暦）を同一比較 |
 | 低 Confidence ゲート | 0.8（既存） | anchor は低Confidence判定後 |
 
@@ -218,3 +220,6 @@ date 基準テンプレートでも、raw 内に構造化 date と一致する�
 - box 基準再正規化・座標シフト: `app/coord_normalizer.py`
 - template 基準切替・DB 同期: `app/db.py`
 - 経路統合: `app/services/image_processing_service.py`, `app/services/receipt_processor.py`
+
+proximity 閾値（目的別定数）・epsilon・Web 書き込みスコープの詳細は
+`specs/proximity-threshold-spec.md`（Issue #66/#67）。
