@@ -102,3 +102,24 @@ def test_extract_clinic_candidates_skips_boxless_and_nonmatches():
     cands = extract_clinic_candidates(entries)
     assert [c["name"] for c in cands] == ["しんかメンタルクリニック"]
     assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]
+
+
+def test_extract_clinic_candidates_nfkc_normalizes_halfwidth_kana():
+    """半角カナ入力を NFKC 正規化して候補に含める (PR #69 レビュー指摘 2)。
+
+    モック抽出（normalize_lines）は NFKC 済みの行から clinic を取るため、
+    候補抽出も同一の正規化を適用する。name も正規化後の文字列とし、
+    DB clinic 名（NFKC 済み保存）との一致を保証する。
+    """
+    from app.llm_extractor import extract_clinic_candidates
+
+    entries = [
+        {
+            "text": "ｼﾝｶﾒﾝﾀﾙｸﾘﾆｯｸ",
+            "confidence": 0.95,
+            "box": [[19, 169], [456, 172], [456, 206], [19, 203]],
+        },
+    ]
+    cands = extract_clinic_candidates(entries)
+    assert [c["name"] for c in cands] == ["シンカメンタルクリニック"]
+    assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]

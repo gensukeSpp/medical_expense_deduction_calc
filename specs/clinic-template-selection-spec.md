@@ -1,6 +1,6 @@
 ---
 created: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-03
 ---
 
 # clinic 名テンプレート選択（coords_corrections 判定） 仕様（Issue #65）
@@ -51,6 +51,11 @@ OCR JSON
 
 ## 判定仕様（select_clinic_by_template）
 
+候補抽出（`extract_clinic_candidates`）はエントリテキストを `normalize_lines` と同一の
+NFKC 正規化（`unicodedata.normalize("NFKC", str(text))`）を適用してからキーワード判定し、
+`name` も正規化後の文字列を返す。半角カナ等の表記揺れをモック抽出・DB clinic 名
+（NFKC 済み保存）と揃える（PR #69 レビュー指摘 2）。
+
 候補ごとに **OCR 順** で以下の判定を行い、採用で即 return する。
 
 | 条件 | 動作 |
@@ -93,8 +98,9 @@ OCR JSON
 
 ## 検証
 
-- `tests/test_llm_wrapper.py`: `extract_clinic_candidates` の OCR 順・除外（+2）。
+- `tests/test_llm_wrapper.py`: `extract_clinic_candidates` の OCR 順・除外（+2）・NFKC 正規化
+  （半角カナ、+1 / PR #69 レビュー指摘 2）。
 - `tests/test_structural_parser.py`: `select_clinic_by_template` の採用/閾値外/DB 無し/date 基準
   （+4）+ 統合 2 件（+2）。
-- 対象 2 ファイル: `uv run pytest tests/test_llm_wrapper.py tests/test_structural_parser.py -q` = **32 passed**。
-- 全テスト: `uv run pytest -q` = **478 passed**（回帰なし）。
+- 対象 2 ファイル: `uv run pytest tests/test_llm_wrapper.py tests/test_structural_parser.py -q` = **33 passed**。
+- 全テスト: `uv run pytest -q` = **479 passed**（回帰なし）。

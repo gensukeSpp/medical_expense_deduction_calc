@@ -70,15 +70,18 @@ def extract_clinic_candidates(
     既存 extract_clinic_from_lines のキーワード判定をエントリ単位（box 付き）で
     行う。box はテンプレート coords_corrections との近接判定に使うため、box の無い
     エントリは候補から除外する。
+    テキストは normalize_lines と同一の NFKC 正規化を適用する（PR #69 レビュー指摘 2）。
+    半角カナ等の表記揺れをモック抽出と揃え、DB clinic 名（NFKC 済み保存）との
+    一致を保証する。
     """
     out: List[Dict[str, Any]] = []
     for entry in ocr_entries or []:
-        text = entry.get("text", "")
+        text = unicodedata.normalize("NFKC", str(entry.get("text", "")))
         box = entry.get("box")
         if not text or not box:
             continue
         if _CLINIC_NAME_RE.search(text):
-            out.append({"name": str(text).strip(), "box": box})
+            out.append({"name": text.strip(), "box": box})
     return out
 
 
