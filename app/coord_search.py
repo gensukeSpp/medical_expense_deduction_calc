@@ -7,6 +7,14 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 from app.normalization import normalize_text
 
+# ── proximity 閾値（px）— Issue #66 ──────────────────────────────
+# 値読み取り経路（前方補正 / layout マッチ / date anchor / clinic 候補選択）:
+VALUE_READ_PROXIMITY: float = 50.0
+# テンプレート学習経路（Web feedback の coords_corrections 書き込み）:
+TEMPLATE_LEARN_PROXIMITY: float = 20.0
+# 浮動小数点境界の許容（距離が閾値ちょうど付近で miss しないように）— Issue #67
+PROXIMITY_EPSILON: float = 1e-6
+
 
 def search_coordinates(
     ocr_entries: List[dict[str, Any]],
@@ -117,7 +125,7 @@ def _euclidean_distance(p1: Tuple[float, float], p2: Tuple[float, float]) -> flo
 def search_by_proximity(
     ocr_entries: List[Dict[str, Any]],
     target_box: List[List[int]],
-    threshold: float = 20.0,
+    threshold: float = TEMPLATE_LEARN_PROXIMITY,
 ) -> Optional[Dict[str, Any]]:
     """Find the OCR entry whose box center is within proximity of target_box center.
 
@@ -158,7 +166,7 @@ def search_by_proximity(
             best_distance = distance
             best_entry = entry
 
-    if best_entry is not None and best_distance <= threshold:
+    if best_entry is not None and best_distance <= threshold + PROXIMITY_EPSILON:
         return best_entry
 
     return None
@@ -167,7 +175,7 @@ def search_by_proximity(
 def search_by_proximity_multi(
     ocr_entries: List[Dict[str, Any]],
     field_box_map: Dict[str, List[List[int]]],
-    threshold: float = 20.0,
+    threshold: float = TEMPLATE_LEARN_PROXIMITY,
 ) -> Dict[str, Optional[Dict[str, Any]]]:
     """Search coordinates for multiple fields by proximity at once.
 
@@ -207,7 +215,7 @@ def _is_multi_box(value: Any) -> bool:
 def search_fields_by_proximity(
     ocr_entries: List[Dict[str, Any]],
     field_box_map: Dict[str, Any],
-    threshold: float = 20.0,
+    threshold: float = TEMPLATE_LEARN_PROXIMITY,
 ) -> Dict[str, Optional[str]]:
     """Search fields by proximity, supporting both single and multi-box formats.
 
@@ -315,7 +323,7 @@ def find_clinic_by_text_similarity(
 def match_template_by_layout(
     ocr_entries: list[dict[str, Any]],
     templates: list[dict[str, Any]],
-    proximity_threshold: float = 50.0,
+    proximity_threshold: float = VALUE_READ_PROXIMITY,
     match_ratio: float = 0.6,
 ) -> Optional[dict[str, Any]]:
     """Find a template whose field coordinates best match the OCR layout.
@@ -327,7 +335,7 @@ def match_template_by_layout(
         ocr_entries: List of OCR entry dicts with 'text', 'confidence', 'box'.
         templates: List of template dicts with 'coords_corrections'.
         proximity_threshold: Max pixel distance for proximity matching.
-                             Default 50.0 (DEFAULT_PROXIMITY_THRESHOLD).
+                             Default ``VALUE_READ_PROXIMITY`` (50.0).
         match_ratio: Minimum ratio of matched fields (0.0-1.0) to accept.
                      Default 0.6.
 
