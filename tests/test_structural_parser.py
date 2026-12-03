@@ -631,6 +631,60 @@ class TestSelectClinicByTemplate:
         assert result is not None
         assert result["clinic"] == "なの花薬局札幌二十四軒店"
 
+    def test_step0_exception_isolated_and_legacy_chain_completes(self, temp_output_dir, temp_db, monkeypatch, caplog):
+        """PR #69 レビュー指摘 3: Step0 で例外が起きても外側の try に巻き込まれず、
+        従来チェーン（Step2/Step3・get_or_create_clinic）が実行される。"""
+        import logging
+
+        from app import structural_parser
+        from app.db import get_or_create_clinic, upsert_template
+
+        # Step0 が成功していれば採用されるテンプレートを seed。
+        # amount をレシート外座標にして Step3 layout マッチも回避（統合テストと同じ構成）。
+        cid = get_or_create_clinic(temp_db, "なの花薬局札幌二十四軒店")
+        upsert_template(
+            temp_db,
+            str(uuid.uuid4()),
+            cid,
+            version=1,
+            coords_corrections={
+                "clinic": [[20, 944], [527, 940], [527, 977], [20, 981]],
+                "amount": [[0, 9999], [10, 9999], [10, 10010], [0, 10010]],
+            },
+        )
+
+        def _boom(candidates, db_path):
+            raise RuntimeError("step0 boom")
+
+        monkeypatch.setattr(structural_parser, "select_clinic_by_template", _boom)
+
+        ocr = [
+            {"text": "相原 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
+            {
+                "text": "しんかメンタルクリニック",
+                "confidence": 0.95,
+                "box": [[19, 169], [456, 172], [456, 206], [19, 203]],
+            },
+            {"text": "調剂日：2026/09/02", "confidence": 0.90, "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
+            {"text": "￥1,450", "confidence": 0.90, "box": [[492, 677], [691, 682], [689, 717], [547, 710]]},
+            {
+                "text": "なの花薬局札幌二十四軒店",
+                "confidence": 0.97,
+                "box": [[11, 959], [474, 951], [474, 988], [11, 996]],
+            },
+        ]
+        raw_path = temp_output_dir / "pharmacy-step0-error.json"
+        write_json_atomic(raw_path, ocr)
+        with caplog.at_level(logging.WARNING):
+            result = process_input_json(raw_path, model="mock", output_dir=temp_output_dir, db_path=temp_db)
+
+        assert result is not None
+        # Step0 が失敗したため clinic は mock 抽出の先頭候補のまま（Step0 成功時は薬局名になる）
+        assert result["clinic"] == "しんかメンタルクリニック"
+        # 例外が隔離され、従来動作（新規クリニック作成）まで完走する
+        assert get_clinic_by_name(temp_db, "しんかメンタルクリニック") is not None
+        assert "Clinic candidate selection failed" in caplog.text
+
     def test_clinic_candidate_selection_no_template_keeps_first(self, temp_output_dir, temp_db):
         """Issue #65: DB テンプレートが無ければ最初の候補（医療機関名）のまま（後方互換）。"""
         ocr = [

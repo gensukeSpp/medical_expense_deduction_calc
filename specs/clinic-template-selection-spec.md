@@ -78,6 +78,9 @@ NFKC 正規化（`unicodedata.normalize("NFKC", str(text))`）を適用してか
 
 - `select_clinic_by_template` が None のときは従来チェーン（Step1 完全一致 → Step2 テキスト類似度
   → Step3 layout）がそのまま動作する。
+- Step0 は Step2/Step3 と同様に個別の try/except で例外を隔離する（PR #69 レビュー指摘 3）。
+  Step0 内で例外（DB 読み取り障害等）が発生しても `logger.warning` を出して従来チェーン
+  （Step2/Step3・`get_or_create_clinic`）を継続し、外側の except には落ちない。
 - 従来チェーンも失敗した場合、`extracted["clinic"]` は mock の最初の候補のまま。
 - 既存 seed テンプレートは `coords_corrections` に **clinic キーを持たない** ため、
   Step0 は clinic_box None で全候補スキップ ⇒ 既存テストの挙動は不変。

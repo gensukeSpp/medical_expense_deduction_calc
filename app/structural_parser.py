@@ -115,13 +115,18 @@ class ExtractionService:
             # 調剤薬局レシートは処方元クリニック名と薬局名の複数候補を持ち、mock 抽出は
             # 最初の候補（医療機関名）を返すことがある。テンプレートと近接する候補があれば
             # それを採用する（案D: テンプレート適用層 / 案A: テンプレート無し候補はスキップ）。
+            # Step2/Step3 と同様に例外を隔離し、Step0 の障害が従来チェーン
+            # （テキスト類似度・layout マッチング）に波及しないようにする。
             if not template and self.db_path and clinic_name:
-                candidates = extract_clinic_candidates(self.get_ocr_entries(ocr_json))
-                selected = select_clinic_by_template(candidates, self.db_path)
-                if selected:
-                    clinic = selected["clinic"]
-                    template = selected["template"]
-                    matched_clinic_name = selected["name"]
+                try:
+                    candidates = extract_clinic_candidates(self.get_ocr_entries(ocr_json))
+                    selected = select_clinic_by_template(candidates, self.db_path)
+                    if selected:
+                        clinic = selected["clinic"]
+                        template = selected["template"]
+                        matched_clinic_name = selected["name"]
+                except Exception as e:
+                    logger.warning("Clinic candidate selection failed: %s", e)
 
             if not template and clinic:
                 template = get_latest_template_by_clinic(self.db_path, clinic["id"])
