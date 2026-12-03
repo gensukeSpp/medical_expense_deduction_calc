@@ -23,6 +23,8 @@ from app.coord_search import (
     search_fields_by_proximity,
     find_clinic_by_text_similarity,
     match_template_by_layout,
+    VALUE_READ_PROXIMITY,
+    PROXIMITY_EPSILON,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,7 +43,7 @@ class TemplateHistoryReferenceCheckerProtocol(Protocol):
 
 
 # Default pixel proximity threshold for coordinate-based template matching.
-DEFAULT_PROXIMITY_THRESHOLD: float = 50.0
+DEFAULT_PROXIMITY_THRESHOLD: float = VALUE_READ_PROXIMITY
 
 
 class OCRResultLoader:
@@ -419,6 +421,6 @@ def select_clinic_by_template(
         c_center = _box_center(cand_box)
         if t_center is None or c_center is None:
             continue
-        if math.dist(t_center, c_center) <= proximity_threshold:
+        if math.dist(t_center, c_center) <= proximity_threshold + PROXIMITY_EPSILON:
             return {"name": name, "clinic": clinic, "template": template}
     return None
