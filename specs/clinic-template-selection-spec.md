@@ -55,6 +55,11 @@ OCR JSON
 NFKC 正規化（`unicodedata.normalize("NFKC", str(text))`）を適用してからキーワード判定し、
 `name` も正規化後の文字列を返す。半角カナ等の表記揺れをモック抽出・DB clinic 名
 （NFKC 済み保存）と揃える（PR #69 レビュー指摘 2）。
+キーワードに「調剤」単独を含むため「調剤日」「調剤報酬」等の非名称行もキーワード一致する。
+`parse_date` / `parse_amount` が値を返す（= 日付・金額を含む）行は候補から除外し、
+`find_clinic_by_text_similarity` の余分な走査を防ぐ（PR #69 レビュー指摘 4）。
+名称行に日付・金額を含むケースは無く、漢数字店名（二十四軒等）は `parse_amount` の
+`[0-9]+` パターンに引かないため誤除外しない。
 
 候補ごとに **OCR 順** で以下の判定を行い、採用で即 return する。
 
@@ -102,8 +107,8 @@ NFKC 正規化（`unicodedata.normalize("NFKC", str(text))`）を適用してか
 ## 検証
 
 - `tests/test_llm_wrapper.py`: `extract_clinic_candidates` の OCR 順・除外（+2）・NFKC 正規化
-  （半角カナ、+1 / PR #69 レビュー指摘 2）。
+  （半角カナ、+1 / PR #69 レビュー指摘 2）・日付・金額行の除外（+1 / PR #69 レビュー指摘 4）。
 - `tests/test_structural_parser.py`: `select_clinic_by_template` の採用/閾値外/DB 無し/date 基準
-  （+4）+ 統合 2 件（+2）。
-- 対象 2 ファイル: `uv run pytest tests/test_llm_wrapper.py tests/test_structural_parser.py -q` = **33 passed**。
-- 全テスト: `uv run pytest -q` = **479 passed**（回帰なし）。
+  （+4）+ 統合 2 件（+2）+ Step0 例外隔離（+1 / PR #69 レビュー指摘 3）。
+- 対象 2 ファイル: `uv run pytest tests/test_llm_wrapper.py tests/test_structural_parser.py -q` = **35 passed**。
+- 全テスト: `uv run pytest -q` = **481 passed**（回帰なし）。

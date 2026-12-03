@@ -54,6 +54,26 @@ def extract_name_from_lines(lines: List[str]) -> Optional[str]:
 _CLINIC_NAME_RE = re.compile(r"クリニック|医院|診療所|薬局|調剤|clinic")
 
 
+def _is_date_or_amount_line(text: str) -> bool:
+    """日付・金額を含む行かどうかを判定する (PR #69 レビュー指摘 4)。
+
+    「調剤」は `_CLINIC_NAME_RE` の名称キーワードに含まれるため、「調剤日: 2026/09/29」
+    「調剤報酬 1,990円」のような非名称行もキーワード一致して clinic 候補に入る。
+    DB に類似名が無い場合の解決結果は無害だが、`find_clinic_by_text_similarity` を
+    余分に走らせるため、日付・金額を含む行は候補から除外する。
+
+    Args:
+        text: 判定対象の行テキスト（NFKC 正規化後）。
+
+    Returns:
+        日付または金額を含む場合 True。parse_date / parse_amount の解析ロジック
+        （実データと同一の判定）を再利用する。
+    """
+    if parse_date(text) is not None:
+        return True
+    return parse_amount(text) is not None
+
+
 def extract_clinic_from_lines(lines: List[str]) -> Optional[str]:
     # clinic heuristic: look for lines containing クリニック|医院|診療所|薬局|調剤
     for line in lines:
@@ -73,6 +93,8 @@ def extract_clinic_candidates(
     テキストは normalize_lines と同一の NFKC 正規化を適用する（PR #69 レビュー指摘 2）。
     半角カナ等の表記揺れをモック抽出と揃え、DB clinic 名（NFKC 済み保存）との
     一致を保証する。
+    日付・金額を含む行（「調剤日: …」「調剤報酬 …円」等）は名称候補から除外する
+    （PR #69 レビュー指摘 4）。
     """
     out: List[Dict[str, Any]] = []
     for entry in ocr_entries or []:
@@ -80,7 +102,7 @@ def extract_clinic_candidates(
         box = entry.get("box")
         if not text or not box:
             continue
-        if _CLINIC_NAME_RE.search(text):
+        if _CLINIC_NAME_RE.search(text) and not _is_date_or_amount_line(text):
             out.append({"name": text.strip(), "box": box})
     return out
 

@@ -123,3 +123,35 @@ def test_extract_clinic_candidates_nfkc_normalizes_halfwidth_kana():
     cands = extract_clinic_candidates(entries)
     assert [c["name"] for c in cands] == ["シンカメンタルクリニック"]
     assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]
+
+
+def test_extract_clinic_candidates_excludes_date_and_amount_lines():
+    """日付・金額を含む「調剤」キーワード行を候補から除外する (PR #69 レビュー指摘 4)。
+
+    「調剤」は `_CLINIC_NAME_RE` のキーワードに含まれるため「調剤日」「調剤報酬」等の
+    非名称行もキーワード一致して候補に入る。実害はないものの
+    `find_clinic_by_text_similarity` を余分に走らせるため、日付・金額を含む行は
+    候補から除外する。名称行（漢数字を含む店名等）は誤除外しない。
+    """
+    from app.llm_extractor import extract_clinic_candidates
+
+    entries = [
+        {
+            "text": "調剤日 2026/09/29",
+            "confidence": 0.92,
+            "box": [[10, 235], [400, 238], [400, 269], [10, 265]],
+        },
+        {
+            "text": "調剤報酬 1,990円",
+            "confidence": 0.91,
+            "box": [[10, 300], [400, 303], [400, 337], [10, 335]],
+        },
+        {
+            "text": "なの花薬局札幌二十四軒店",
+            "confidence": 0.97,
+            "box": [[11, 959], [474, 951], [474, 988], [11, 996]],
+        },
+    ]
+    cands = extract_clinic_candidates(entries)
+    assert [c["name"] for c in cands] == ["なの花薬局札幌二十四軒店"]
+    assert cands[0]["box"] == [[11, 959], [474, 951], [474, 988], [11, 996]]
