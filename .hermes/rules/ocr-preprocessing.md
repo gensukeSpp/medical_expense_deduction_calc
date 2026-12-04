@@ -58,13 +58,28 @@ cv2.adaptiveThreshold(enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_
 
 | ファイル                                   | 内容                       |
 | ------------------------------------------ | -------------------------- |
-| `{stem}_{mtime}-raw_data.json`             | 前処理なしの OCR 結果（原本・温存） |
-| `{stem}_{mtime}-raw_data.preprocessed.json`| 前処理後・再OCR の結果（別名保存） |
+| `{stem}_{mtime}-raw_data.json`             | 正規名の OCR 結果（原本・温存）。前処理成功時は前処理済み昇格結果に置き換わる |
+| `{stem}_{mtime}-raw_data.preprocessed.json`| 前処理後・再OCR の結果（別名保存→昇格で正規名へ移動） |
+| `{stem}_{mtime}-raw_data.previous.json`    | 昇格前の原本（退避・保持） |
 | `{stem}_{mtime}-structured_data.json`      | 構造化データ               |
 | `processed/preprocessed_{画像名}`          | 前処理後画像（目視検証用） |
 
 ※ 前処理なし/ありの 2 ファイルを両方残すことで、目視・JSON 比較による効果検証ができる。
 ※ 前処理済み raw が存在する場合、後段（正規化・パース）はそちらを対象にする。
+
+### Issue #72: 前処理済み raw の正規名昇格
+
+- structured data 生成**成功後**、`{stem}_{mtime}-raw_data.preprocessed.json` を
+  正規名 `{stem}_{mtime}-raw_data.json` へ昇格し、原本は
+  `{stem}_{mtime}-raw_data.previous.json` に退避する（前処理なし画像は不変）。
+- 昇格により、正規名で raw box を参照するテンプレート補正・学習（Web フィードバック）が
+  前処理の OCR 結果を利用できる。
+- `-raw_data.preprocessed.json` は昇格後に存在しない（`-raw_data.json` へ rename）。
+  structured_data.json の命名（`{stem}_{mtime}-structured_data.json`）は不変。
+- low_confidence 判定と `low_confidence: true` フラグ付与は昇格と独立で従来どおり。
+- 昇格は冪等（`previous.json` が既にあれば再昇格しない）。失敗時は原本を復元し、
+  ログに記録する（処理自体は継続）。
+- 実装: `app/raw_switch.py::promote_preprocessed_raw()`。
 
 ## 実装上の注意
 

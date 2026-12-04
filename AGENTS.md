@@ -279,6 +279,9 @@ refactor #<issue>: <description>
 要点:
 - raw JSON: `{image_stem}_{mtime}-raw_data.json`
 - 前処理済み raw JSON: `{image_stem}_{mtime}-raw_data.preprocessed.json`
+- 前処理後: 前処理済みを `{image_stem}_{mtime}-raw_data.json` へ昇格し原本を
+  `{image_stem}_{mtime}-raw_data.previous.json` に退避（Issue #72）。
+  詳細は `.hermes/rules/ocr-preprocessing.md`
 - structured JSON: `{image_stem}_{mtime}-structured_data.json`
 - 前処理済み画像: `processed/preprocessed_{画像名}`
 
