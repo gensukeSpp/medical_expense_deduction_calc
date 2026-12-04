@@ -1,4 +1,7 @@
 import sys
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def main():
@@ -104,6 +107,15 @@ def main():
         if structured is None:
             print(f"Failed to process input JSON: {args.input_json}")
         else:
+            # Issue #64: template_history 参照判定（表示のみ）を構造化抽出後に実行する。
+            # JSON 入力経路は前処理・昇格が無いため、ここが最終段となる。
+            if args.db_path:
+                try:
+                    from app.services.template_history_reference import run_template_history_reference
+
+                    run_template_history_reference(args.input_json, structured, args.db_path)
+                except Exception:
+                    logger.exception("template_history reference check failed for %s", args.input_json)
             print(f"Structured data written for {args.input_json}")
         return
 

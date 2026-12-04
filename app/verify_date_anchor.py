@@ -9,6 +9,12 @@ chosen and what fields were extracted.
 The tool operates ONLY on working copies (--raw/--db are copied to a temp
 dir) and never calls process_input_json / insert_receipt, so originals and
 the receipts table are never modified.
+
+Deprecated (ADR 001, 2026-12-04): date anchor の微調整は断念済みで、座標基準は
+topmost を維持する。本ツールは date anchor 経路を実データで再生・検証するための
+専用 CLI として温存する（削除しない）。date anchor を前提とする新規提案を
+行う場合は ADR 001 と `references/adr-001-consensus.md`（issue 計画 Skill）を
+参照し、ユーザーの明示承認を得ること。
 """
 
 from __future__ import annotations

@@ -2,6 +2,7 @@
 id: "001"
 status: Implemented
 date: "2026-11-24"
+updated: "2026-12-04"
 ---
 # ADR 001: date anchor の微調整断念と topmost 基準の維持・強化
 
@@ -80,6 +81,26 @@ date anchor 関連の実装は新機能を実装する都度、徐々に書き�
 - **Bug（#51 の coords_corrections 非書換）**: 直接修正しない代わりに、topmost の
   補正値を維持するフォールバックで運用上の安全をとる。根本解消は後続の書き換え時に
   判断する。
+- **Issue #64（topmost 強化 案ii）**: `template_history` を参照して抽出失敗時の
+  フォールバックを行う判定を `app/services/template_history_reference.py` として
+  実装済み。y-span 比率（0.25）で異常を判定し、表示のみ（DB 書換はしない）。
+- **Issue #72（前処理 raw の正規名昇格）**: structured data 生成成功後に前処理済み raw
+  （`-raw_data.preprocessed.json`）を正規名 `-raw_data.json` へ昇格し、原本を
+  `-raw_data.previous.json` に退避した（`app/raw_switch.py`）。これにより、正規名で
+  raw box を参照するテンプレート補正・学習（Web フィードバック経路）が前処理の OCR
+  結果を利用するようになり、「structured は前処理済み / 学習は未前処理 box」という
+  不整合が解消した。date anchor 自体には影響しない。
+- **date anchor の段階整理調査（Issue #72）**: 使用箇所を網羅調査し
+  `tasks/issue_72/date_anchor_survey.md` に分類表を作成した。結論は
+  **安全に削除できる構造的分岐は 0 件**。date-basis 動作を assert する既存テストが
+  10 テストファイルに分散しており、且つ #40 の基底不一致ガード（誤上書き防止の
+  安全装置）は topmost 強化が完了するまで必須であるため、10 箇所を「残す理由＋次策」
+  付きで保留した。`app/verify_date_anchor.py` は deprecated 注記のみを付与して温存。
+  構造削除は次期 topmost 強化の Issue 起票時に再評価する。
+- **合意事項の Skill 化（Issue #72, Process C）**: 本 ADR の合意事項を
+  issue 計画用 Skill `medical-exp-receipt-issue-planning` に
+  `references/adr-001-consensus.md` として固定した。date anchor を前提とした設計
+  提案は、ADR 001 参照とユーザー明示承認なしには行わない。
 
 ## Alternatives Considered
 

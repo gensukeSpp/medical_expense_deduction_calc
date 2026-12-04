@@ -1,0 +1,62 @@
+"""Promote the preprocessed raw OCR file to the canonical name (Issue #72).
+
+The Web feedback path resolves OCR boxes for template learning by the canonical
+name ``{stem}_{mtime}-raw_data.json`` (ocr_coordinate_service.py lists it
+first; receipt_file_repository.load_raw_data globs it). When OCR was re-run
+under preprocessing, the best boxes live in ``-raw_data.preprocessed.json``, so
+the plain-named file is stale. After structured data is generated from the
+preprocessed raw, promote it to the canonical name and archive the original as
+``-raw_data.previous.json``.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+def promote_preprocessed_raw(plain_path: Path, preprocessed_path: Path) -> Optional[Path]:
+    """Promote preprocessed raw to the canonical -raw_data.json name (Issue #72).
+
+    Renames ``preprocessed_path`` -> ``plain_path`` and archives the previous
+    plain file as ``<stem>-raw_data.previous.json``. Idempotent: no-op and
+    returns None when either file is missing or a previous file already exists.
+    On a rename failure the original plain file is never lost (best-effort
+    rollback).
+
+    Args:
+        plain_path: canonical ``{stem}_{mtime}-raw_data.json`` path.
+        preprocessed_path: ``{stem}_{mtime}-raw_data.preprocessed.json`` path.
+
+    Returns:
+        The canonical path after promotion, or None when nothing was promoted.
+    """
+    if not plain_path.exists() or not preprocessed_path.exists():
+        return None
+    previous_path = Path(str(plain_path).replace("-raw_data.json", "-raw_data.previous.json"))
+    if previous_path.exists():
+        logger.info("Promotion already applied; previous file exists: %s", previous_path)
+        return None
+    try:
+        os.rename(plain_path, previous_path)
+    except OSError:
+        logger.exception("Failed to archive %s to %s", plain_path, previous_path)
+        raise
+    try:
+        os.rename(preprocessed_path, plain_path)
+    except OSError:
+        # 原本を復元: archive を戻すことで canonical ファイルを再構築する
+        # ※ os.replace を使うのは、昇格失敗の原因となった I/O 障害の影響を受けず
+        #   確実に復元できるようにするため（os.replace は同一 FS 内で原子的に上書きする）
+        try:
+            os.replace(previous_path, plain_path)
+        except OSError:
+            logger.exception("Rollback failed for %s; original preserved at %s", plain_path, previous_path)
+        logger.exception("Failed to promote %s to %s; rolled back", preprocessed_path, plain_path)
+        raise
+    logger.info("Promoted %s -> %s (original archived to %s)", preprocessed_path, plain_path, previous_path)
+    return plain_path
