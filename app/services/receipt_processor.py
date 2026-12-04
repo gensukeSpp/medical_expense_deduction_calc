@@ -258,6 +258,18 @@ class ReceiptProcessor:
                     except Exception:
                         LOG.exception("Failed to set low_confidence flag for %s", output_json_path)
 
+                # Issue #72: structured data 生成成功時のみ、前処理済み raw を正規名へ昇格する。
+                # 後続の Web フィードバック/テンプレート学習が正規名 -raw_data.json で box を参照するため、
+                # 前処理結果を canonical に反映し原本は -raw_data.previous.json に退避する。
+                # （前処理なし＝active_raw_path == output_json_path のときは何もしない）
+                if structured is not None and active_raw_path != output_json_path:
+                    try:
+                        from app.raw_switch import promote_preprocessed_raw
+
+                        promote_preprocessed_raw(output_json_path, active_raw_path)
+                    except Exception:
+                        LOG.exception("Failed to promote preprocessed raw for %s", active_raw_path)
+
                 # Cleanup resized image
                 if resized_path and resized_path.exists():
                     self.file_repository.cleanup_file(resized_path)

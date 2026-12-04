@@ -102,6 +102,18 @@ class ImageProcessingService:
         if low_confidence:
             self._apply_low_confidence_flag(image_path, output_dir, mtime)
 
+        # Issue #72: structured data 生成成功時のみ、前処理済み raw を正規名へ昇格する。
+        # 後続の Web フィードバック/テンプレート学習が正規名 -raw_data.json で box を参照するため、
+        # 前処理結果を canonical に反映し原本は -raw_data.previous.json に退避する。
+        # （前処理なし＝active_raw_path == output_json_path のときは何もしない）
+        if structured is not None and active_raw_path != output_json_path:
+            try:
+                from app.raw_switch import promote_preprocessed_raw
+
+                promote_preprocessed_raw(output_json_path, active_raw_path)
+            except Exception:
+                logger.exception("Failed to promote preprocessed raw for %s", output_json_path)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

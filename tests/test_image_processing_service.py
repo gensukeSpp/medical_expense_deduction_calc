@@ -438,6 +438,64 @@ class TestProcessPreprocessRetry:
         # 再試行後もまだ低Confidence → flag 付与
         mock_aug.assert_called_once_with(image_path, output_dir, mtime)
 
+    def test_promotes_preprocessed_raw_after_successful_extraction(
+        self, service: ImageProcessingService, image_path: Path, output_dir: Path, tmp_path: Path
+    ):
+        mtime = int(image_path.stat().st_mtime)
+        raw_path = output_dir / f"receipt-001_{mtime}-raw_data.json"
+        preprocessed_raw_path = output_dir / f"receipt-001_{mtime}-raw_data.preprocessed.json"
+        processed_dir = tmp_path / "processed"
+        processed_dir.mkdir()
+
+        with (
+            patch.object(service, "_run_ocr"),
+            patch.object(service, "_get_topmost_confidence", return_value=(True, 0.5)),
+            patch.object(service, "_preprocess_and_retry", return_value=preprocessed_raw_path),
+            patch.object(service, "_normalize_coords", return_value=False),
+            patch.object(service, "_parse_structured", return_value={"clinic": "A"}),
+            patch.object(service, "_apply_low_confidence_flag"),
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+        ):
+            service.process(
+                image_path,
+                output_dir,
+                model="mock",
+                db_path=None,
+                processed_dir=processed_dir,
+                preprocess_mode="clahe+adaptive",
+            )
+
+        mock_promote.assert_called_once_with(raw_path, preprocessed_raw_path)
+
+    def test_does_not_promote_when_extraction_failed(
+        self, service: ImageProcessingService, image_path: Path, output_dir: Path, tmp_path: Path
+    ):
+        mtime = int(image_path.stat().st_mtime)
+        raw_path = output_dir / f"receipt-001_{mtime}-raw_data.json"
+        preprocessed_raw_path = output_dir / f"receipt-001_{mtime}-raw_data.preprocessed.json"
+        processed_dir = tmp_path / "processed"
+        processed_dir.mkdir()
+
+        with (
+            patch.object(service, "_run_ocr"),
+            patch.object(service, "_get_topmost_confidence", return_value=(True, 0.5)),
+            patch.object(service, "_preprocess_and_retry", return_value=preprocessed_raw_path),
+            patch.object(service, "_normalize_coords", return_value=False),
+            patch.object(service, "_parse_structured", return_value=None),
+            patch.object(service, "_apply_low_confidence_flag"),
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+        ):
+            service.process(
+                image_path,
+                output_dir,
+                model="mock",
+                db_path=None,
+                processed_dir=processed_dir,
+                preprocess_mode="clahe+adaptive",
+            )
+
+        mock_promote.assert_not_called()
+
     def test_no_preprocess_when_confident(self, service, image_path, output_dir, tmp_path):
         mtime = int(image_path.stat().st_mtime)
         raw_path = output_dir / f"receipt-001_{mtime}-raw_data.json"

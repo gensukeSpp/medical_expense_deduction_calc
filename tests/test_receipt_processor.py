@@ -166,6 +166,75 @@ class TestSyncProcess:
         failed_files = list(processor.file_repository.failed_dir.glob("*"))
         assert len(failed_files) >= 1
 
+    @patch("app.raw_switch.promote_preprocessed_raw")
+    @patch(
+        "app.coord_normalizer.normalize_coordinates",
+        return_value={"normalized": False, "low_confidence": False, "topmost_confidence": 0.95},
+    )
+    @patch("app.ocr_pipeline.process_image")
+    @patch("app.structural_parser.process_input_json", return_value={"clinic": "A"})
+    def test_promotes_preprocessed_raw_after_successful_extraction(
+        self,
+        mock_process_input_json,
+        mock_process_image,
+        mock_normalize_coordinates,
+        mock_promote,
+        processor: ReceiptProcessor,
+        image_path: Path,
+    ):
+        # 有効画像で OCR 0 行の場合、process_image は出力 raw JSON を書く（Issue #60 ガード対策）
+        def write_raw(image_path, output_json_path, **kwargs):
+            output_json_path.parent.mkdir(parents=True, exist_ok=True)
+            output_json_path.write_text("[]")
+            return []
+
+        mock_process_image.side_effect = write_raw
+        processor.processed_dir = processor.file_repository.processed_dir
+        processor.preprocess_mode = "clahe"
+        processor.preprocess_force = True
+        processor.target_short_side = 1200
+        processor.output_dir.mkdir(parents=True, exist_ok=True)
+
+        result = processor._sync_process(image_path)
+
+        assert result is True
+        mtime = int(image_path.stat().st_mtime)
+        output_json_path = processor.output_dir / f"{image_path.stem}_{mtime}-raw_data.json"
+        preprocessed_raw_path = processor.output_dir / f"{image_path.stem}_{mtime}-raw_data.preprocessed.json"
+        mock_promote.assert_called_once_with(output_json_path, preprocessed_raw_path)
+
+    @patch("app.raw_switch.promote_preprocessed_raw")
+    @patch(
+        "app.coord_normalizer.normalize_coordinates",
+        return_value={"normalized": False, "low_confidence": False, "topmost_confidence": 0.95},
+    )
+    @patch("app.ocr_pipeline.process_image")
+    @patch("app.structural_parser.process_input_json", return_value=None)
+    def test_does_not_promote_when_extraction_failed(
+        self,
+        mock_process_input_json,
+        mock_process_image,
+        mock_normalize_coordinates,
+        mock_promote,
+        processor: ReceiptProcessor,
+        image_path: Path,
+    ):
+        def write_raw(image_path, output_json_path, **kwargs):
+            output_json_path.parent.mkdir(parents=True, exist_ok=True)
+            output_json_path.write_text("[]")
+            return []
+
+        mock_process_image.side_effect = write_raw
+        processor.processed_dir = processor.file_repository.processed_dir
+        processor.preprocess_mode = "clahe"
+        processor.preprocess_force = True
+        processor.output_dir.mkdir(parents=True, exist_ok=True)
+
+        result = processor._sync_process(image_path)
+
+        assert result is True
+        mock_promote.assert_not_called()
+
     @patch("app.ocr_pipeline.process_image", return_value=[])
     def test_returns_false_and_moves_to_failed_when_empty_result_and_no_raw(
         self, mock_process_image, processor: ReceiptProcessor, image_path: Path
