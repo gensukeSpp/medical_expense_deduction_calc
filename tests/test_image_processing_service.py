@@ -467,6 +467,72 @@ class TestProcessPreprocessRetry:
 
         mock_promote.assert_called_once_with(raw_path, preprocessed_raw_path)
 
+    def test_runs_template_history_reference_after_promotion_when_db_path(
+        self, service: ImageProcessingService, image_path: Path, output_dir: Path, tmp_path: Path
+    ):
+        """Issue #64: 参照判定は raw 昇格後に、正規名 raw を対象に実行される。"""
+        mtime = int(image_path.stat().st_mtime)
+        raw_path = output_dir / f"receipt-001_{mtime}-raw_data.json"
+        preprocessed_raw_path = output_dir / f"receipt-001_{mtime}-raw_data.preprocessed.json"
+        processed_dir = tmp_path / "processed"
+        processed_dir.mkdir()
+        db_path = tmp_path / "db.sqlite3"
+
+        with (
+            patch.object(service, "_run_ocr"),
+            patch.object(service, "_get_topmost_confidence", return_value=(True, 0.5)),
+            patch.object(service, "_preprocess_and_retry", return_value=preprocessed_raw_path),
+            patch.object(service, "_normalize_coords", return_value=False),
+            patch.object(service, "_parse_structured", return_value={"clinic": "A"}),
+            patch.object(service, "_apply_low_confidence_flag"),
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            service.process(
+                image_path,
+                output_dir,
+                model="mock",
+                db_path=db_path,
+                processed_dir=processed_dir,
+                preprocess_mode="clahe+adaptive",
+            )
+
+        mock_promote.assert_called_once_with(raw_path, preprocessed_raw_path)
+        # 参照判定は昇格後（最終 raw は正規名）を対象に実行される
+        mock_ref.assert_called_once_with(raw_path, {"clinic": "A"}, db_path)
+
+    def test_does_not_run_template_history_reference_without_db_path(
+        self, service: ImageProcessingService, image_path: Path, output_dir: Path, tmp_path: Path
+    ):
+        """db_path 未指定なら参照判定は実行されない。"""
+        mtime = int(image_path.stat().st_mtime)
+        raw_path = output_dir / f"receipt-001_{mtime}-raw_data.json"
+        preprocessed_raw_path = output_dir / f"receipt-001_{mtime}-raw_data.preprocessed.json"
+        processed_dir = tmp_path / "processed"
+        processed_dir.mkdir()
+
+        with (
+            patch.object(service, "_run_ocr"),
+            patch.object(service, "_get_topmost_confidence", return_value=(True, 0.5)),
+            patch.object(service, "_preprocess_and_retry", return_value=preprocessed_raw_path),
+            patch.object(service, "_normalize_coords", return_value=False),
+            patch.object(service, "_parse_structured", return_value={"clinic": "A"}),
+            patch.object(service, "_apply_low_confidence_flag"),
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            service.process(
+                image_path,
+                output_dir,
+                model="mock",
+                db_path=None,
+                processed_dir=processed_dir,
+                preprocess_mode="clahe+adaptive",
+            )
+
+        mock_promote.assert_called_once_with(raw_path, preprocessed_raw_path)
+        mock_ref.assert_not_called()
+
     def test_does_not_promote_when_extraction_failed(
         self, service: ImageProcessingService, image_path: Path, output_dir: Path, tmp_path: Path
     ):

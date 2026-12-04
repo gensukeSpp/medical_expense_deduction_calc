@@ -270,6 +270,17 @@ class ReceiptProcessor:
                     except Exception:
                         LOG.exception("Failed to promote preprocessed raw for %s", active_raw_path)
 
+                # Issue #64: template_history 参照判定（表示のみ）を最後（raw 昇格後）に実行する。
+                # structured 生成・昇格が完了した canonical raw を対象に、最終状態で
+                # name / amount 異常を判定して履歴を表示する（表示のみ・値は書き換えない）。
+                if structured is not None and self.db_path:
+                    try:
+                        from app.services.template_history_reference import run_template_history_reference
+
+                        run_template_history_reference(output_json_path, structured, self.db_path)
+                    except Exception:
+                        LOG.exception("template_history reference check failed for %s", output_json_path)
+
                 # Cleanup resized image
                 if resized_path and resized_path.exists():
                     self.file_repository.cleanup_file(resized_path)

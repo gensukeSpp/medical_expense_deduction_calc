@@ -114,6 +114,17 @@ class ImageProcessingService:
             except Exception:
                 logger.exception("Failed to promote preprocessed raw for %s", output_json_path)
 
+        # Issue #64: template_history 参照判定（表示のみ）を最後（raw 昇格後）に実行する。
+        # structured 生成・昇格が完了した canonical raw（出力は正規名）を対象に、
+        # 前処理済み box を含む最終状態で name / amount 異常を判定して履歴を表示する。
+        if structured is not None and db_path:
+            try:
+                from app.services.template_history_reference import run_template_history_reference
+
+                run_template_history_reference(output_json_path, structured, db_path)
+            except Exception:
+                logger.exception("template_history reference check failed for %s", output_json_path)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

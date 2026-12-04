@@ -203,6 +203,66 @@ class TestSyncProcess:
         preprocessed_raw_path = processor.output_dir / f"{image_path.stem}_{mtime}-raw_data.preprocessed.json"
         mock_promote.assert_called_once_with(output_json_path, preprocessed_raw_path)
 
+    @patch("app.services.template_history_reference.run_template_history_reference")
+    @patch("app.raw_switch.promote_preprocessed_raw")
+    @patch(
+        "app.coord_normalizer.normalize_coordinates",
+        return_value={"normalized": False, "low_confidence": False, "topmost_confidence": 0.95},
+    )
+    @patch("app.ocr_pipeline.process_image")
+    @patch("app.structural_parser.process_input_json", return_value={"clinic": "A"})
+    def test_runs_template_history_reference_after_promotion_when_db_path(
+        self,
+        mock_process_input_json,
+        mock_process_image,
+        mock_normalize_coordinates,
+        mock_promote,
+        mock_ref,
+        tmp_path: Path,
+        image_path: Path,
+    ):
+        """Issue #64: 参照判定は raw 昇格後に、正規名 raw を対象に実行される。"""
+        proc = ReceiptProcessor(
+            ocr=MagicMock(),
+            file_repository=self._make_repo(tmp_path),
+            output_dir=tmp_path / "output",
+            model="mock",
+            db_path=tmp_path / "db.sqlite3",
+            retries=0,
+            processed_dir=tmp_path / "processed",
+            preprocess_mode="clahe",
+            preprocess_force=True,
+        )
+        proc.processed_dir = proc.file_repository.processed_dir
+        proc.processed_dir.mkdir(exist_ok=True)
+
+        def write_raw(image_path, output_json_path, **kwargs):
+            output_json_path.parent.mkdir(parents=True, exist_ok=True)
+            output_json_path.write_text("[]")
+            return []
+
+        mock_process_image.side_effect = write_raw
+
+        result = proc._sync_process(image_path)
+
+        assert result is True
+        mtime = int(image_path.stat().st_mtime)
+        output_json_path = proc.output_dir / f"{image_path.stem}_{mtime}-raw_data.json"
+        preprocessed_raw_path = proc.output_dir / f"{image_path.stem}_{mtime}-raw_data.preprocessed.json"
+        mock_promote.assert_called_once_with(output_json_path, preprocessed_raw_path)
+        # 参照判定は昇格後（最終 raw は正規名）を対象に実行される
+        mock_ref.assert_called_once_with(output_json_path, {"clinic": "A"}, proc.db_path)
+
+    @staticmethod
+    def _make_repo(tmp_path: Path):
+        from app.services.file_repository import FileRepository
+
+        return FileRepository(
+            tmp_path / "input",
+            tmp_path / "processed",
+            tmp_path / "failed",
+        )
+
     @patch("app.raw_switch.promote_preprocessed_raw")
     @patch(
         "app.coord_normalizer.normalize_coordinates",

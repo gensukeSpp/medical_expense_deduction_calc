@@ -9,6 +9,7 @@ structured data の name / amount 抽出値が壊れている可能性を y 座�
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 LOG = logging.getLogger("template_history_reference")
@@ -264,3 +265,37 @@ class TemplateHistoryReferenceChecker:
             f"coords={history.get('coords_corrections')}"
         )
         return history
+
+
+def run_template_history_reference(
+    raw_path: Path | str,
+    structured: Mapping[str, Any],
+    db_path: Any,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[Mapping[str, Any]]:
+    """昇格後（最終 raw）に対して template_history 参照判定を実行する（Issue #64）。
+
+    raw ファイルを読み、異常判定→履歴参照→ログ表示を通しで行うヘルパー。
+    structured 生成・raw 昇格後に末尾で呼ぶのが意図された用法。表示のみで
+    抽出値やテンプレートは書き換えない。
+
+    Args:
+        raw_path: 正規名 raw OCR JSON（昇格後の canonical）パス。
+        structured: 構造化抽出結果。
+        db_path: SQLite パス。None なら判定を行わない。
+        log: ログ用コールバック（テスト用。None なら LOG.info）。
+
+    Returns:
+        適合した template_history 履歴 dict、条件不一致なら None。
+    """
+    if db_path is None or not structured:
+        return None
+    try:
+        from app.input import read_json
+
+        ocr_json = read_json(Path(raw_path))
+    except Exception:
+        LOG.exception("Failed to load raw for template_history reference: %s", raw_path)
+        return None
+    checker = TemplateHistoryReferenceChecker(log=log)
+    return checker.check(ocr_json, structured, db_path)
