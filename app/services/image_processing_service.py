@@ -102,28 +102,12 @@ class ImageProcessingService:
         if low_confidence:
             self._apply_low_confidence_flag(image_path, output_dir, mtime)
 
-        # Issue #72: structured data 生成成功時のみ、前処理済み raw を正規名へ昇格する。
-        # 後続の Web フィードバック/テンプレート学習が正規名 -raw_data.json で box を参照するため、
-        # 前処理結果を canonical に反映し原本は -raw_data.previous.json に退避する。
-        # （前処理なし＝active_raw_path == output_json_path のときは何もしない）
-        if structured is not None and active_raw_path != output_json_path:
-            try:
-                from app.raw_switch import promote_preprocessed_raw
+        # Issue #72 + #64: structured 確定後の後処理（前処理 raw の昇格 + template_history 参照判定）。
+        # Watcher (ReceiptProcessor) と同一手順を保証するためヘルパーに集約している
+        # （PR #73 レビュー M2）。ログの対象パスは canonical 正規名に統一される。
+        from app.services.template_history_reference import finalize_after_structured
 
-                promote_preprocessed_raw(output_json_path, active_raw_path)
-            except Exception:
-                logger.exception("Failed to promote preprocessed raw for %s", output_json_path)
-
-        # Issue #64: template_history 参照判定（表示のみ）を最後（raw 昇格後）に実行する。
-        # structured 生成・昇格が完了した canonical raw（出力は正規名）を対象に、
-        # 前処理済み box を含む最終状態で name / amount 異常を判定して履歴を表示する。
-        if structured is not None and db_path:
-            try:
-                from app.services.template_history_reference import run_template_history_reference
-
-                run_template_history_reference(output_json_path, structured, db_path)
-            except Exception:
-                logger.exception("template_history reference check failed for %s", output_json_path)
+        finalize_after_structured(output_json_path, active_raw_path, structured, db_path)
 
     # ------------------------------------------------------------------
     # Internal helpers

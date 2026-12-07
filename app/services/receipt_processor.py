@@ -258,28 +258,12 @@ class ReceiptProcessor:
                     except Exception:
                         LOG.exception("Failed to set low_confidence flag for %s", output_json_path)
 
-                # Issue #72: structured data 生成成功時のみ、前処理済み raw を正規名へ昇格する。
-                # 後続の Web フィードバック/テンプレート学習が正規名 -raw_data.json で box を参照するため、
-                # 前処理結果を canonical に反映し原本は -raw_data.previous.json に退避する。
-                # （前処理なし＝active_raw_path == output_json_path のときは何もしない）
-                if structured is not None and active_raw_path != output_json_path:
-                    try:
-                        from app.raw_switch import promote_preprocessed_raw
+                # Issue #72 + #64: structured 確定後の後処理（前処理 raw の昇格 + template_history 参照判定）。
+                # CLI (ImageProcessingService) と同一手順を保証するためヘルパーに集約している
+                # （PR #73 レビュー M2）。ログの対象パスは canonical 正規名に統一される。
+                from app.services.template_history_reference import finalize_after_structured
 
-                        promote_preprocessed_raw(output_json_path, active_raw_path)
-                    except Exception:
-                        LOG.exception("Failed to promote preprocessed raw for %s", active_raw_path)
-
-                # Issue #64: template_history 参照判定（表示のみ）を最後（raw 昇格後）に実行する。
-                # structured 生成・昇格が完了した canonical raw を対象に、最終状態で
-                # name / amount 異常を判定して履歴を表示する（表示のみ・値は書き換えない）。
-                if structured is not None and self.db_path:
-                    try:
-                        from app.services.template_history_reference import run_template_history_reference
-
-                        run_template_history_reference(output_json_path, structured, self.db_path)
-                    except Exception:
-                        LOG.exception("template_history reference check failed for %s", output_json_path)
+                finalize_after_structured(output_json_path, active_raw_path, structured, self.db_path)
 
                 # Cleanup resized image
                 if resized_path and resized_path.exists():
