@@ -161,6 +161,24 @@ uv run pytest tests/test_normalization.py::test_parse_amount_numeric -v
 uv run pytest -k "test_parse" -v
 ```
 
+## Change-sensitive invariants
+
+- Keep OCR and JSON stages separate: raw OCR JSON is coordinate-bearing input, while structured JSON is normalized
+  extracted output. Do not substitute one for the other or promote a preprocessed raw file except through
+  `app/raw_switch.py`.
+- Preserve the existing coordinate bases. A `topmost` template may only be handled against topmost/raw coordinates;
+  a `date` template must not receive topmost-based field overwrites, and date-basis corrections must remain date-basis.
+- Preserve DB/JSON synchronization after date-anchor normalization. Call the existing
+  `update_receipt_ocr_json_by_source()` path; do not call `process_input_json()` again for that receipt.
+- Keep preprocessing to at most one retry per image. Preserve both raw variants during verification, then promote
+  only a successful preprocessed result and retain the original as `-raw_data.previous.json`.
+- Keep monthly compensation stored per receipt and calculate totals as a sum of
+  `max(0, amount - compensation)` per row. Do not implement a monthly compensation total as a second subtraction.
+- Keep Web mutations loopback-only and limited to paths under the user's home directory. Preserve the non-blocking
+  watch-lock behavior; route HTTP changes through `WatchController` instead of mutating watcher state from handlers.
+- Schema changes are coupled: update `docs/schema.sql` and `app/db_migrations.py` together, make migrations idempotent,
+  enable foreign keys, and verify existing DBs as well as fresh installations.
+
 ## Project-specific notes
 
 - `README.md`, `AGENTS.md`, `GEMINI.md`, and `QWEN.md` all describe the same core design: OCR-first receipt processing with SQLite-backed persistence and a human review loop.
