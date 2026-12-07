@@ -23,9 +23,14 @@ def promote_preprocessed_raw(plain_path: Path, preprocessed_path: Path) -> Optio
     """Promote preprocessed raw to the canonical -raw_data.json name (Issue #72).
 
     Renames ``preprocessed_path`` -> ``plain_path`` and archives the previous
-    plain file as ``<stem>-raw_data.previous.json``. Idempotent: no-op and
-    returns None when either file is missing or a previous file already exists.
-    On a rename failure the original plain file is never lost (best-effort
+    plain file as ``<stem>-raw_data.previous.json``. When a previous file
+    already exists (same image re-run), the promotion still happens: the
+    preprocessed file overwrites the plain file via ``os.replace`` while the
+    previous file is kept untouched (the first original is preserved). This is
+    because a CLI re-run overwrites the plain file with a fresh
+    non-preprocessed raw, which would leave the canonical name stale.
+    No-op and returns None when either file is missing. On a rename failure in
+    the first-run path the original plain file is never lost (best-effort
     rollback).
 
     Args:
@@ -39,8 +44,22 @@ def promote_preprocessed_raw(plain_path: Path, preprocessed_path: Path) -> Optio
         return None
     previous_path = Path(str(plain_path).replace("-raw_data.json", "-raw_data.previous.json"))
     if previous_path.exists():
-        logger.info("Promotion already applied; previous file exists: %s", previous_path)
-        return None
+        # 再実行 (PR #73 レビュー H1): previous は初回原本を保持し上書きしない。
+        # plain は CLI 再実行の _run_ocr で前処理なし raw に上書きされているため、
+        # 前処理済み raw を plain へ上書きして昇格をやり直す。
+        # os.replace は原子的なので失敗時も plain は無傷（rollback 不要）。
+        try:
+            os.replace(preprocessed_path, plain_path)
+        except OSError:
+            logger.exception("Failed to re-promote %s to %s", preprocessed_path, plain_path)
+            raise
+        logger.info(
+            "Re-promoted %s -> %s (previous kept as first original: %s)",
+            preprocessed_path,
+            plain_path,
+            previous_path,
+        )
+        return plain_path
     try:
         os.rename(plain_path, previous_path)
     except OSError:

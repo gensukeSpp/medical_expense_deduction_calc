@@ -60,7 +60,7 @@ cv2.adaptiveThreshold(enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_
 | ------------------------------------------ | -------------------------- |
 | `{stem}_{mtime}-raw_data.json`             | 正規名の OCR 結果（原本・温存）。前処理成功時は前処理済み昇格結果に置き換わる |
 | `{stem}_{mtime}-raw_data.preprocessed.json`| 前処理後・再OCR の結果（別名保存→昇格で正規名へ移動） |
-| `{stem}_{mtime}-raw_data.previous.json`    | 昇格前の原本（退避・保持） |
+| `{stem}_{mtime}-raw_data.previous.json`    | 初回昇格時の原本（退避・保持。再実行でも上書きしない） |
 | `{stem}_{mtime}-structured_data.json`      | 構造化データ               |
 | `processed/preprocessed_{画像名}`          | 前処理後画像（目視検証用） |
 
@@ -77,7 +77,9 @@ cv2.adaptiveThreshold(enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_
 - `-raw_data.preprocessed.json` は昇格後に存在しない（`-raw_data.json` へ rename）。
   structured_data.json の命名（`{stem}_{mtime}-structured_data.json`）は不変。
 - low_confidence 判定と `low_confidence: true` フラグ付与は昇格と独立で従来どおり。
-- 昇格は冪等（`previous.json` が既にあれば再昇格しない）。失敗時は原本を復元し、
+- 再実行時（`previous.json` が既にある場合）も昇格を実施する: 前処理済み raw を
+  正規名へ上書きし、`previous.json` は初回の原本を保持する（CLI 再実行で正規名が
+  前処理なし raw に上書きされるため。PR #73 レビュー H1）。失敗時は原本を復元し、
   ログに記録する（処理自体は継続）。
 - 実装: `app/raw_switch.py::promote_preprocessed_raw()`。
 
