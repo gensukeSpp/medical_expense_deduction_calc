@@ -69,13 +69,25 @@ def promote_preprocessed_raw(plain_path: Path, preprocessed_path: Path) -> Optio
         os.rename(preprocessed_path, plain_path)
     except OSError:
         # 原本を復元: archive を戻すことで canonical ファイルを再構築する
-        # ※ os.replace を使うのは、昇格失敗の原因となった I/O 障害の影響を受けず
-        #   確実に復元できるようにするため（os.replace は同一 FS 内で原子的に上書きする）
+        # ※ os.replace を使うのはテスト都合（test_rolls_back_on_promote_failure が
+        #   os.rename を monkeypatch するため、rollback を os.rename にすると
+        #   monkeypatch の影響を受ける）。POSIX では os.rename と os.replace は同じ
+        #   rename(2) であり、障害耐性に差は無い。
         try:
             os.replace(previous_path, plain_path)
+            logger.exception("Failed to promote %s to %s; rolled back", preprocessed_path, plain_path)
         except OSError:
-            logger.exception("Rollback failed for %s; original preserved at %s", plain_path, previous_path)
-        logger.exception("Failed to promote %s to %s; rolled back", preprocessed_path, plain_path)
+            # rollback 失敗時は canonical raw が存在しないまま処理が継続し、後続の
+            # raw 読込は previous を拾わない。運用者が発見できるよう canonical 不在と
+            # 原本の所在を明示する。
+            logger.exception(
+                "Failed to promote %s to %s and rollback failed: canonical raw %s is missing; "
+                "original preserved at %s",
+                preprocessed_path,
+                plain_path,
+                plain_path,
+                previous_path,
+            )
         raise
     logger.info("Promoted %s -> %s (original archived to %s)", preprocessed_path, plain_path, previous_path)
     return plain_path

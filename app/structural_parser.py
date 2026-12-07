@@ -328,7 +328,12 @@ def process_input_json(
     output_dir: Path | str = "output_json",
     db_path: Optional[Path | str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Legacy entry point for backward compatibility."""
+    """Legacy entry point for backward compatibility.
+
+    template_history 参照表示は行わない（呼び出し元の責務。参照表示が必要な経路は
+    ``run_template_history_reference()`` を呼ぶこと。詳細は
+    specs/template-history-reference-spec.md 参照）。
+    """
     extractor = ExtractionService(model, db_path)
     normalizer = DataNormalizationService()
     repository = ReceiptRepository(db_path)
