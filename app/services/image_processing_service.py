@@ -102,6 +102,13 @@ class ImageProcessingService:
         if low_confidence:
             self._apply_low_confidence_flag(image_path, output_dir, mtime)
 
+        # Issue #72 + #64: structured 確定後の後処理（前処理 raw の昇格 + template_history 参照判定）。
+        # Watcher (ReceiptProcessor) と同一手順を保証するためヘルパーに集約している
+        # （PR #73 レビュー M2）。ログの対象パスは canonical 正規名に統一される。
+        from app.services.template_history_reference import finalize_after_structured
+
+        finalize_after_structured(output_json_path, active_raw_path, structured, db_path)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

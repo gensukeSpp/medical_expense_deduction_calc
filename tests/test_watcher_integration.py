@@ -192,7 +192,12 @@ def test_scan_and_process_forces_preprocessing_for_confident_receipt(tmp_path):
     )
 
     assert count == 1
-    assert (output_dir / f"confident_{int(img_path.stat().st_mtime)}-raw_data.preprocessed.json").exists()
+    mtime = int(img_path.stat().st_mtime)
+    # Issue #72: structured data 生成成功後は前処理済み raw が正規名へ昇格し、
+    # 原本は -raw_data.previous.json に退避する（-raw_data.preprocessed.json は残らない）。
+    assert (output_dir / f"confident_{mtime}-raw_data.json").exists()
+    assert (output_dir / f"confident_{mtime}-raw_data.previous.json").exists()
+    assert not (output_dir / f"confident_{mtime}-raw_data.preprocessed.json").exists()
     assert (processed_dir / "preprocessed_confident.jpg").exists()
     assert len(list(output_dir.glob("*-structured_data.json"))) == 1
 

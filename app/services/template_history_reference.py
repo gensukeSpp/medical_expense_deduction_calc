@@ -1,14 +1,19 @@
-"""template_history 参照判定（Issue #64）。
+"""template_history 参照判定（Issue #64）と structured 確定後の後処理。
 
 structured data の name / amount 抽出値が壊れている可能性を y 座標で判定し、
 基準に適合した場合のみ template_history の最新 coords_corrections を表示する。
 
 本 Issue は表示のみ。値や ``templates.coords_corrections`` は書き換えない。
+
+あわせて、CLI (ImageProcessingService) と Watcher (ReceiptProcessor) の両経路で
+重複していた「structured 確定後の後処理」（前処理 raw の昇格 + template_history
+参照判定）を :func:`finalize_after_structured` に集約する（PR #73 レビュー M2）。
 """
 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 LOG = logging.getLogger("template_history_reference")
@@ -264,3 +269,81 @@ class TemplateHistoryReferenceChecker:
             f"coords={history.get('coords_corrections')}"
         )
         return history
+
+
+def run_template_history_reference(
+    raw_path: Path | str,
+    structured: Mapping[str, Any],
+    db_path: Any,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[Mapping[str, Any]]:
+    """昇格後（最終 raw）に対して template_history 参照判定を実行する（Issue #64）。
+
+    raw ファイルを読み、異常判定→履歴参照→ログ表示を通しで行うヘルパー。
+    structured 生成・raw 昇格後に末尾で呼ぶのが意図された用法。表示のみで
+    抽出値やテンプレートは書き換えない。
+
+    Args:
+        raw_path: 正規名 raw OCR JSON（昇格後の canonical）パス。
+        structured: 構造化抽出結果。
+        db_path: SQLite パス。None なら判定を行わない。
+        log: ログ用コールバック（テスト用。None なら LOG.info）。
+
+    Returns:
+        適合した template_history 履歴 dict、条件不一致なら None。
+    """
+    if db_path is None or not structured:
+        return None
+    try:
+        from app.input import read_json
+
+        ocr_json = read_json(Path(raw_path))
+    except Exception:
+        LOG.exception("Failed to load raw for template_history reference: %s", raw_path)
+        return None
+    checker = TemplateHistoryReferenceChecker(log=log)
+    return checker.check(ocr_json, structured, db_path)
+
+
+def finalize_after_structured(
+    output_json_path: Path | str,
+    active_raw_path: Path | str,
+    structured: Optional[Mapping[str, Any]],
+    db_path: Any,
+) -> None:
+    """structured 確定後の後処理（raw 昇格 + template_history 参照判定）を通しで行う。
+
+    Issue #72 の前処理 raw 昇格と Issue #64 の template_history 参照判定は、
+    CLI (ImageProcessingService) と Watcher (ReceiptProcessor) の両経路で
+    同一の手順が必要なため、ここに集約する（PR #73 レビュー M2）。
+    ログの対象パスは canonical 正規名（``output_json_path``）に統一する。
+
+    Args:
+        output_json_path: canonical ``{stem}_{mtime}-raw_data.json`` パス。
+        active_raw_path: structured 生成に使った raw パス（前処理済みの場合あり）。
+        structured: 構造化抽出結果。None の場合は何もしない。
+        db_path: SQLite パス。None なら template_history 参照判定をスキップする。
+    """
+    if structured is None:
+        return
+
+    # Issue #72: structured data 生成成功時のみ、前処理済み raw を正規名へ昇格する。
+    # 後続の Web フィードバック/テンプレート学習が正規名 -raw_data.json で box を参照するため、
+    # 前処理結果を canonical に反映し原本は -raw_data.previous.json に退避する。
+    # （前処理なし＝active_raw_path == output_json_path のときは何もしない）
+    if Path(active_raw_path) != Path(output_json_path):
+        try:
+            from app.raw_switch import promote_preprocessed_raw
+
+            promote_preprocessed_raw(Path(output_json_path), Path(active_raw_path))
+        except Exception:
+            LOG.exception("Failed to promote preprocessed raw for %s", output_json_path)
+
+    # Issue #64: template_history 参照判定（表示のみ）を最後（raw 昇格後）に実行する。
+    # structured 生成・昇格が完了した canonical raw を対象に、最終状態で
+    # name / amount 異常を判定して履歴を表示する（表示のみ・値は書き換えない）。
+    if db_path:
+        try:
+            run_template_history_reference(Path(output_json_path), structured, db_path)
+        except Exception:
+            LOG.exception("template_history reference check failed for %s", output_json_path)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 
@@ -348,51 +350,152 @@ def test_reference_does_not_modify_templates_or_history(temp_db):
     assert history_after == history_before
 
 
-def test_receipt_processing_service_calls_reference_checker(tmp_path):
-    from app.structural_parser import ReceiptProcessingService
+def test_run_template_history_reference_helper(tmp_path):
+    """`run_template_history_reference()` が raw を読み判定→履歴表示までを通し行う。"""
+    from app.services.template_history_reference import run_template_history_reference
 
-    class _Loader:
-        def load(self, path):
-            return [_entry("山田", 10, 20), _entry("様", 100, 110)]
-
-    class _Extractor:
-        def extract(self, ocr_json):
-            return {"name": "山田", "clinic": "X", "amount": None, "date": None}
-
-    class _Normalizer:
-        def normalize(self, extracted, ocr_json):
-            return extracted
-
-    class _Repository:
-        db_path = tmp_path / "test.db"
-
-        def save(self, *args, **kwargs):
-            return None
-
-    class _Writer:
-        def write(self, *args, **kwargs):
-            return None
-
-    class _Checker:
-        def __init__(self):
-            self.calls = []
-
-        def check(self, ocr_json, structured, db_path):
-            self.calls.append((ocr_json, structured, db_path))
-            return None
-
-    checker = _Checker()
-    service = ReceiptProcessingService(
-        extractor=_Extractor(),
-        normalizer=_Normalizer(),
-        repository=_Repository(),
-        writer=_Writer(),
-        loader=_Loader(),
-        reference_checker=checker,
+    raw_path = tmp_path / "raw.json"
+    raw_path.write_text(
+        '[{"text": "山田", "box": [[0,10],[100,10],[100,110],[0,110]]},'
+        ' {"text": "様", "box": [[0,100],[100,100],[100,110],[0,110]]}]',
+        encoding="utf-8",
     )
+    structured = {"name": "山田", "clinic": "X", "amount": None, "date": None}
+    # 実 DB パスだが存在しない（モード ro で開くと None 扱い）→ 履歴なしとなり表示なしで None。
+    assert run_template_history_reference(raw_path, structured, str(tmp_path / "missing.db")) is None
 
-    service.process(tmp_path / "raw.json", tmp_path)
 
-    assert len(checker.calls) == 1
-    assert checker.calls[0][1]["name"] == "山田"
-    assert checker.calls[0][2] == tmp_path / "test.db"
+def test_run_template_history_reference_loading_failure_returns_none(tmp_path):
+    """raw 読み込み失敗時も例外を伝播させず None を返す。"""
+    from app.services.template_history_reference import run_template_history_reference
+
+    assert run_template_history_reference(tmp_path / "nope.json", {"name": "X"}, tmp_path / "x.db") is None
+
+
+def test_run_template_history_reference_skips_without_db_or_structured(tmp_path):
+    """db_path 未指定 or structured 空のときは何もしない。"""
+    from app.services.template_history_reference import run_template_history_reference
+
+    raw_path = tmp_path / "raw.json"
+    raw_path.write_text("[]", encoding="utf-8")
+
+    assert run_template_history_reference(raw_path, {"name": "X"}, None) is None
+    assert run_template_history_reference(raw_path, {}, "/tmp/x.db") is None
+
+
+def test_run_template_history_reference_uses_injected_lookup():
+    """カスタム lookup/loader を注入して表示まで倣える（単体）。"""
+    from app.services.template_history_reference import TemplateHistoryReferenceChecker
+
+    entries = [_entry("山田", 10, 20), _entry("様", 100, 110)]
+    history = {"version": 1, "coords_corrections": {"name": []}}
+    logs: list[str] = []
+    checker = TemplateHistoryReferenceChecker(
+        db_load_history=lambda db, c: history,
+        db_clinic_name_to_id=lambda db, n: "cl1",
+        log=logs.append,
+    )
+    out = checker.check(entries, {"name": "山田", "clinic": "X", "amount": None}, "/tmp/x.db")
+    assert out == history
+    assert logs
+
+
+class TestFinalizeAfterStructured:
+    """`finalize_after_structured()` — structured 確定後の後処理（PR #73 レビュー M2）。"""
+
+    def test_noop_without_structured(self, tmp_path):
+        """structured が None のときは昇格も参照判定も行わない。"""
+        from app.services.template_history_reference import finalize_after_structured
+
+        output_json_path = tmp_path / "img_1-raw_data.json"
+        active_raw_path = tmp_path / "img_1-raw_data.preprocessed.json"
+
+        with (
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            finalize_after_structured(output_json_path, active_raw_path, None, tmp_path / "db.sqlite3")
+
+        mock_promote.assert_not_called()
+        mock_ref.assert_not_called()
+
+    def test_promotes_when_preprocessed(self, tmp_path):
+        """前処理済み raw（active != canonical）があるとき promote が呼ばれる。"""
+        from app.services.template_history_reference import finalize_after_structured
+
+        output_json_path = tmp_path / "img_1-raw_data.json"
+        active_raw_path = tmp_path / "img_1-raw_data.preprocessed.json"
+
+        with (
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            finalize_after_structured(output_json_path, active_raw_path, {"clinic": "A"}, None)
+
+        mock_promote.assert_called_once_with(output_json_path, active_raw_path)
+        # db_path なしのため参照判定はスキップ
+        mock_ref.assert_not_called()
+
+    def test_skips_promotion_without_preprocessing(self, tmp_path):
+        """前処理なし（active == canonical）のとき promote は呼ばれず、参照判定のみ実行される。"""
+        from app.services.template_history_reference import finalize_after_structured
+
+        output_json_path = tmp_path / "img_1-raw_data.json"
+
+        with (
+            patch("app.raw_switch.promote_preprocessed_raw") as mock_promote,
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            finalize_after_structured(output_json_path, output_json_path, {"clinic": "A"}, tmp_path / "db.sqlite3")
+
+        mock_promote.assert_not_called()
+        mock_ref.assert_called_once_with(output_json_path, {"clinic": "A"}, tmp_path / "db.sqlite3")
+
+    def test_runs_reference_with_db_path(self, tmp_path):
+        """db_path ありのとき参照判定が canonical raw を対象に呼ばれる。"""
+        from app.services.template_history_reference import finalize_after_structured
+
+        output_json_path = tmp_path / "img_1-raw_data.json"
+        active_raw_path = tmp_path / "img_1-raw_data.preprocessed.json"
+        db_path = tmp_path / "db.sqlite3"
+
+        with (
+            patch("app.raw_switch.promote_preprocessed_raw"),
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            finalize_after_structured(output_json_path, active_raw_path, {"clinic": "A"}, db_path)
+
+        mock_ref.assert_called_once_with(output_json_path, {"clinic": "A"}, db_path)
+
+    def test_continues_after_promotion_failure(self, tmp_path):
+        """昇格が失敗しても例外を握り、参照判定は実行される。"""
+        from app.services.template_history_reference import finalize_after_structured
+
+        output_json_path = tmp_path / "img_1-raw_data.json"
+        active_raw_path = tmp_path / "img_1-raw_data.preprocessed.json"
+        db_path = tmp_path / "db.sqlite3"
+
+        with (
+            patch("app.raw_switch.promote_preprocessed_raw", side_effect=OSError("disk full")),
+            patch("app.services.template_history_reference.run_template_history_reference") as mock_ref,
+        ):
+            # 例外が伝播しないこと
+            finalize_after_structured(output_json_path, active_raw_path, {"clinic": "A"}, db_path)
+
+        mock_ref.assert_called_once_with(output_json_path, {"clinic": "A"}, db_path)
+
+    def test_swallows_reference_failure(self, tmp_path):
+        """参照判定が失敗しても例外を握る（後続処理を止めない）。"""
+        from app.services.template_history_reference import finalize_after_structured
+
+        output_json_path = tmp_path / "img_1-raw_data.json"
+
+        with (
+            patch("app.raw_switch.promote_preprocessed_raw"),
+            patch(
+                "app.services.template_history_reference.run_template_history_reference",
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            # 例外が伝播しないこと
+            finalize_after_structured(output_json_path, output_json_path, {"clinic": "A"}, tmp_path / "db.sqlite3")

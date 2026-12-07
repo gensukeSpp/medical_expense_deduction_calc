@@ -258,6 +258,13 @@ class ReceiptProcessor:
                     except Exception:
                         LOG.exception("Failed to set low_confidence flag for %s", output_json_path)
 
+                # Issue #72 + #64: structured 確定後の後処理（前処理 raw の昇格 + template_history 参照判定）。
+                # CLI (ImageProcessingService) と同一手順を保証するためヘルパーに集約している
+                # （PR #73 レビュー M2）。ログの対象パスは canonical 正規名に統一される。
+                from app.services.template_history_reference import finalize_after_structured
+
+                finalize_after_structured(output_json_path, active_raw_path, structured, self.db_path)
+
                 # Cleanup resized image
                 if resized_path and resized_path.exists():
                     self.file_repository.cleanup_file(resized_path)

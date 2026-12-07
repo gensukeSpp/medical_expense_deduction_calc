@@ -4,7 +4,7 @@ import math
 import uuid
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.input import read_json
 from app.llm_extractor import get_llm_client, extract_clinic_candidates
@@ -28,18 +28,6 @@ from app.coord_search import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class TemplateHistoryReferenceCheckerProtocol(Protocol):
-    """template_history 参照判定チェッカーの利用側プロトコル。"""
-
-    def check(
-        self,
-        ocr_json: Any,
-        structured: Dict[str, Any],
-        db_path: Optional[Path | str],
-    ) -> Optional[Dict[str, Any]]:
-        """判定結果を返す。"""
 
 
 # Default pixel proximity threshold for coordinate-based template matching.
@@ -272,14 +260,12 @@ class ReceiptProcessingService:
         repository: ReceiptRepository,
         writer: OutputWriter,
         loader: OCRResultLoader,
-        reference_checker: Optional[TemplateHistoryReferenceCheckerProtocol] = None,
     ):
         self.extractor = extractor
         self.normalizer = normalizer
         self.repository = repository
         self.writer = writer
         self.loader = loader
-        self.reference_checker = reference_checker
 
     def process(self, input_path: Path | str, output_dir: Path | str) -> Optional[Dict[str, Any]]:
         input_path = Path(input_path)
@@ -305,18 +291,6 @@ class ReceiptProcessingService:
         except Exception as e:
             append_error(output_dir, str(input_path), str(e), "normalization", {"extracted": extracted})
             structured = extracted
-
-        # 3.5 template_history 参照判定（Issue #64）
-        # 表示のみ。DB パスなし、異常なし、クリニック/履歴不一致の場合は何もしない。
-        try:
-            checker = self.reference_checker
-            if checker is None:
-                from app.services.template_history_reference import TemplateHistoryReferenceChecker
-
-                checker = TemplateHistoryReferenceChecker()
-            checker.check(ocr_json, structured, self.repository.db_path)
-        except Exception:
-            logger.exception("template_history reference check failed for %s", input_path)
 
         # 4. Write Output
         try:
@@ -354,7 +328,12 @@ def process_input_json(
     output_dir: Path | str = "output_json",
     db_path: Optional[Path | str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Legacy entry point for backward compatibility."""
+    """Legacy entry point for backward compatibility.
+
+    template_history 参照表示は行わない（呼び出し元の責務。参照表示が必要な経路は
+    ``run_template_history_reference()`` を呼ぶこと。詳細は
+    specs/template-history-reference-spec.md 参照）。
+    """
     extractor = ExtractionService(model, db_path)
     normalizer = DataNormalizationService()
     repository = ReceiptRepository(db_path)

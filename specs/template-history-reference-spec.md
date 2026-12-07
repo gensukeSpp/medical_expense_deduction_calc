@@ -1,6 +1,6 @@
 ---
 created: 2026-11-27
-updated: 2026-12-01
+updated: 2026-12-07
 ---
 
 # template_history 参照判定 仕様（Issue #64）
@@ -15,7 +15,15 @@ structured data の `name` / `amount` が OCR 上の本来の位置から大き�
 
 1. OCR JSON からリスト形式（`{"words": [...]}` を含む）の entry を取得する。
 2. `evaluate_extraction()` で `name` / `amount` の異常を判定する。
-3. `ReceiptProcessingService.process()` の normalize 直後、出力 write 前に参照 checker を呼ぶ。
+3. `ReceiptProcessingService.process()` は従来 normalize 直後に参照 checker を呼んでいたが、
+   Issue #72 の前処理 raw 昇格と整合させるため、昇格後（最終 raw 確定後）に呼ぶよう移した。
+   呼び出しは各オーケストレーター（`ImageProcessingService` / `ReceiptProcessor`）の
+   末尾で `run_template_history_reference(raw_path, structured, db_path)` を実行する。
+   JSON 入力経路（`main.py --input-json`、前処理・昇格なし）は構造化抽出後に
+   `run_template_history_reference()` を呼ぶ。
+   `process_input_json()` 自体は参照表示を行わない。参照表示は呼び出し元の責務であり、
+   `process_input_json()` を直接呼ぶ経路（開発用スクリプト等）では参照表示が行われない
+   （PR #73 レビュー M5）。
 4. 異常あり、かつクリニック名を完全一致で `clinic_id` に変換できた場合だけ、
    そのクリニックの `template_history` 最新 version を取得する。
 5. 履歴があれば INFO ログへ `coords_corrections` を表示する。
