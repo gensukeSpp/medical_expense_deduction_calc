@@ -6,8 +6,8 @@
 graph LR
     T0[T0: tasks/issue_75 文書保存] --> T1[T1: db.apply_approved_correction + テスト]
     T1 --> T2[T2: 補正計算 compute_corrections + テスト]
-    T2 --> T3[T3: CorrectionProposalService.build_proposal + テスト]
-    T3 --> T4[T4: approve 統合 + structured非永続化のテスト]
+    T3[T3: CorrectionProposalService.build_proposal + テスト]
+    T4[T4: approve 統合（単一トランザクション）+ structured data 更新のテスト]
     T4 --> T5[T5: docs(.hermes/rules / spec)（任意）]
 ```
 
@@ -118,6 +118,30 @@ def test_apply_approved_correction_rejects_non_topmost(temp_db):
     assert n_hist == 0   # スナップショットも挿入されない
 
 
+def test_apply_approved_correction_rejects_null_basis(temp_db):
+    """coord_basis が NULL（基準不明）でも topmost 扱いせず反映しない（PR #76 レビュー [高-2]）。"""
+    import sqlite3
+
+    from app.db import apply_approved_correction, get_db_connection, upsert_clinic
+
+    upsert_clinic(temp_db, "c1", "X")
+    # coord_basis を NULL で挿入（NOT NULL DEFAULT をバイパスするため明示 UPDATE）
+    with get_db_connection(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO templates (id, clinic_id, version, coords_corrections, coord_basis) VALUES (?, ?, ?, ?, NULL)",
+            ("t1", "c1", 1, '{"name": "A"}'),
+        )
+
+    assert apply_approved_correction(temp_db, "c1", {"name": "B"}, changed_fields=["name"]) is False
+
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT coords_corrections, version, coord_basis FROM templates WHERE id='t1'").fetchone()
+        n_hist = conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"]
+    assert t["coord_basis"] is None
+    assert t["coords_corrections"] == '{"name": "A"}'
+    assert n_hist == 0
+
+
 def test_apply_approved_correction_no_template_noop(temp_db):
     """テンプレ未学習クリニックは no-op（False）で例外を投げず、行を作らない。"""
     from app.db import apply_approved_correction, get_db_connection, upsert_clinic
@@ -133,7 +157,7 @@ def test_apply_approved_correction_no_template_noop(temp_db):
 ```bash
 uv run pytest tests/test_db.py -q
 ```
-（3 件が ImportError / AttributeError で red。既存 DB テストは影響を受けず pass 維持を確認）
+（4 件が ImportError / AttributeError で red（NULL テスト含む）。既存 DB テストは影響を受けず pass 維持を確認）
 
 ### Step 3: 最小実装（`app/db.py` 末尾に追加）
 
@@ -179,7 +203,9 @@ def apply_approved_correction(
                 (clinic_id,),
             )
             row = cursor.fetchone()
-            if row is None or (row["coord_basis"] or "topmost") != "topmost":
+            # NULL（基準不明）も topmost 扱いしない（PR #76 レビュー [高-2]）。schema の
+            # NOT NULL DEFAULT 'topmost' は実データ保証とせず、行の値で厳密判定する。
+            if row is None or row["coord_basis"] != "topmost":
                 return False
 
             old_coords = json.loads(row["coords_corrections"]) if row["coords_corrections"] else {}
@@ -553,7 +579,7 @@ uv run pytest tests/test_correction_proposal_service.py -q
 
 ---
 
-## T4: `approve`（DB 反映統合 + structured data 更新）+ テスト
+## T4: `approve`（DB 反映統合 = 単一トランザクション + structured data 更新）+ テスト
 
 ### Step 1: 失敗テスト（追記）
 
@@ -688,10 +714,13 @@ uv run pytest tests/test_correction_proposal_service.py -q
 
         反映対象は ①templates.coords_corrections（+ 履歴スナップショット）と
         ②承認した受信レシートの structured data（diff フィールドの補正後値）の両方。
-        ②は既存の receipt 更新経路（db.add_correction 相当で receipts.normalized_json /
-        corrections 行、ファイルは write_json_atomic）を使う。receipt 二重登録
-        （process_input_json 再実行）は行わない。proposal に receipt_id と
-        structured_data_path が無い場合は反映しない（False）。
+        **①と②（receipts.normalized_json / corrections 行）は同一 SQLite トランザクションで
+        適用し、部分反映を防ぐ**（PR #76 レビュー [高-3]）。②の DB 更新は既存経路
+        （db.add_correction 相当）を同じ接続で実行する内部関数に集約する。structured_data.json
+        ファイル反映は同一トランザクションに入らないため、**失敗時は呼び出し側へ返し、
+        成功（DB commit 済み）だけ True を返す**（部分成功の区別を戻り値で明示）。
+        receipt 二重登録（process_input_json 再実行）は行わない。proposal に clinic_id /
+        approved_coords が無い場合は反映しない（False）。
         """
         if not proposal:
             return False
@@ -701,42 +730,45 @@ uv run pytest tests/test_correction_proposal_service.py -q
         receipt_id = proposal.get("receipt_id")
         structured_path = proposal.get("structured_data_path")
         if not clinic_id or not approved_coords:
+            self._log("[correction_proposal] approve skipped: clinic_id / approved_coords missing")
             return False
 
-        from app.db import apply_approved_correction, add_correction
+        # ① templates + ② receipts(normalized_json + corrections) を単一トランザクションで適用
+        from app.db import apply_approved_correction_with_receipt
 
-        applied = apply_approved_correction(
+        applied = apply_approved_correction_with_receipt(
             db_path,
             str(clinic_id),
             approved_coords,
             changed_fields=list(corrections.keys()),
             history_reason="template_history_approval",
+            receipt_id=receipt_id,
+            structured_updates={
+                field: diff for field, diff in corrections.items() if receipt_id
+            },
         )
         if not applied:
             return False
 
-        # ── ② 受信レシートの structured data を補正後値へ更新（既存経路）──
-        if receipt_id and structured_path:
-            for field, diff in corrections.items():
-                add_correction(
-                    db_path,
-                    receipt_id,
-                    field,
-                    old_value=str(diff.get("before", "")),
-                    new_value=str(diff.get("after", "")),
-                )
-            # ファイル反映: 既存 structured JSON を読んで diff フィールドを更新し原子書き込み
-            _apply_structured_file(structured_path, corrections)
+        # ③ structured_data.json ファイル反映（DB 外・別ステップ）
+        #    失敗時は False を返し、DB は既に commit 済みであることをログで明示（部分反映の可能性）。
+        if structured_path:
+            ok = _apply_structured_file(structured_path, corrections)
+            if not ok:
+                self._log(f"[correction_proposal] approve: DB updated but file {structured_path} failed")
+                return False
         return True
 ```
 
-> **実装時の整合**: 実装方針の安全側として、`apply_approved_correction` が False（テンプレ無し/
-> 非 topmost）なら structured data も更新しない（両者は連動）。ファイル反映の `_apply_structured_file`
-> は「JSON 読み込み → corrections の after を代入 → `write_json_atomic`」を行う小さなヘルパーで、
-> 受け渡しは proposal 内に済ませる（open/parse/close の try で FileNotFoundError は False で吸収）。
-> ※ `db.add_correction` は receipt 行が存在しないと ValueError を上げる。approve 対象の receipt は
-> 既に登録済み前提（proposal 生成時に存在検証済みであるべき）。test 側は add_correction の
-> 実引数に合わせて調整可（old/new の型を数値で持ちたい場合は diff の before/after を float 化）。
+> **実装時の整合（[高-3] 対応）**: approve は単一トランザクションの実装に変更する。db.py に
+> `apply_approved_correction_with_receipt(...)` を追加し、`apply_approved_correction` のトランザクション
+> 内（同じ `with conn`）で receipts.normalized_json の diff フィールド更新 + corrections 行挿入まで行う
+> （既存 `db.add_correction` のロジックを同一接続で実行する内部ヘルパーへ抽出）。`apply_approved_correction`
+> （templates のみ）は legacy として残すか、with_receipt 版へ置き換える。structured_data.json ファイルは
+> DB 外のため同一トランザクションに含めず、失敗を戻り値で区別する。coords_corrections 反映は topmost
+> guard（NULL も除外・高-2）を維持。processing 経路の既存 add_correction の呼ばれ方に合わせて内部構造を調整。
+> ※ receipt_id 無しでも templates 更新のみは行う（受信レシートのない運用）。corrections が空の場合は
+> structured 更新はスキップ。
 
 ### Step 4: 通過確認
 ```bash
@@ -752,8 +784,8 @@ uv run pytest tests/test_correction_proposal_service.py -q
 ## T5: ドキュメント（任意）
 
 ### Step 1–4
-- `specs/template-history-correction-approval-spec.md` 新規：背景・フロー・入出力・topmost ガード表・構造化データ非永続化の決定・受け入れ条件マッピング。
-- `.hermes/rules/template-history-reference.md` に「#75 補正反映（approve / apply_approved_correction）」節を追記し、AGENTS.md 関連ファイルのリンクを維持。
+- `specs/template-history-correction-approval-spec.md` 新規：背景・フロー・入出力・topmost ガード表・承認時 structured data 更新（② separate ステップ）の決定・受け入れ条件マッピング。
+- `.hermes/rules/template-history-reference.md` に「#75 補正反映（approve / apply_approved_correction_with_receipt）」節を追記し、AGENTS.md 関連ファイルのリンクを維持。
 - write_file 後の U+FFFD 検証を実行（`count(chr(0xFFFD))` が 0）。
 
 ### Step 5
@@ -782,5 +814,8 @@ black .
 - 補正後値の正しさは UI 承認が担保（本 Issue は計算→反映のみ）。
 - 受信レシート自身の値への適用は UI レイヤ（#74）の責務。
 - `VALUE_READ_PROXIMITY=50`（READ 系）と `TEMPLATE_LEARN_PROXIMITY=20`（LEARN 系）を混同しない。
-- coord_basis None（レガシー行）: build は「不明＝提案しない」（安全側）、db 関数は明示 topmost のみ反映。
+- coord_basis None / NULL（基準不明）: build も db も「不明＝反映しない」（安全側）。db 層は `row["coord_basis"] != "topmost"` で厳密判定（PR #76 レビュー [高-2]）。
+- approve の部分反映防止: ①templates 更新と ②receipts 更新は同一トランザクション（`apply_approved_correction_with_receipt`）。ファイル反映は DB 外のため失敗を戻り値で区別（PR #76 レビュー [高-3]）。
+- `_load_history`（中-4）は UI 層（#74）実装まで必要ない場合は削除。
+- 型不正時の無言の空結果（中-5）は debug ログ追加で対処。
 - plan 内コピペテストは草案。fixture 実態に合わせて赤→緑で修正する。

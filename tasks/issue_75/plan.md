@@ -3,7 +3,9 @@
 ## Goal（1 文）
 
 CLI / Web が共有できる「template_history 由来の補正計算・承認判定・DB 反映」の共通サービス層を実装し、
-**明示承認時のみ** `templates.coords_corrections` を単一トランザクションで安全に更新する永続化境界を確立する。
+**明示承認時のみ** ①`templates.coords_corrections`（単一トランザクションで更新・履歴スナップショット記録）と
+②受信レシートの structured data（diff フィールド）を安全に永続化する永続化境界を確立する。
+（②の追加と「templates 更新必要」の確定は PR #76 レビュー [高-1] を経て Issue #75 本文に反映済み）
 
 ## 現状（コンテキスト）
 
@@ -49,7 +51,7 @@ CLI / Web が共有できる「template_history 由来の補正計算・承認�
 | 補正値の算出 | history の `coords_corrections` の box（`name`/`amount`）で `search_fields_by_proximity(..., VALUE_READ_PROXIMITY)` を OCR entries に適用して読む（#64 参照判定の履歴 coords を使う）。`様` 除去・複数 box 連結は `search_fields_by_proximity` が既に処理。 |
 | 差分判定 | `name` は `normalize_text`、`amount` は `parse_amount` で正規化して比較。抽出値が None または現値と同一ならそのフィールドは補正対象に**しない**。 |
 | 補正候補なし | 履歴なし / 対象不一致 / 異常なし（#64 判定が None）/ 差分なし → **proposal は None**（承認対象を作らない）。 |
-| topmost ガード | `get_latest_template_by_clinic().coord_basis` が `'topmost'` でない（`'date'` または None/不明）場合は **補正提案を作らず、DB を変更しない**。ガードは build 時と **db 関数内の両方**で行う（二重防御）。 |
+| topmost ガード | `get_latest_template_by_clinic().coord_basis` が `'topmost'` と一致しない（`'date'` または None/不明）場合は **補正提案を作らず、DB を変更しない**。ガードは build 時と **db 関数内の両方**で行う（二重防御）。**NULL（基準不明）も topmost 扱いしない**（PR #76 レビュー [高-2] 反映）。 |
 | 承認時 DB | `apply_approved_correction(db_path, clinic_id, approved_coords, changed_fields, reason, receipt_id)` を **単一 `with conn`** で実行：①現テンプレ参照（id/version/coords/basis）→ ②basis!=topmost なら中断（False）→ ③現 coords を template_history にスナップショット挿入 → ④templates を approved_coords と version+1 で UPDATE。**承認元の template_history 行は変更・削除しない**。 |
 | structured data 永続化（固定する決定・**承認時は変更**） | **承認（「はい」選択）時に既存の structured data（`*-structured_data.json` と `receipts.normalized_json`）の diff フィールド（name / amount）を補正後値へ更新する**。反映対象は ①`templates.coords_corrections`（将来の他レシート抽出用）+ ②承認した受信レシートの structured data、の両方。②は既存の receipt 更新経路（`db.add_correction` 相当：`receipts.normalized_json` + `corrections` 行の更新、必要なら `ReceiptUpdater.update_receipt`）を使い、**`process_input_json()` を再実行しない**（receipt 二重登録禁止）。`update_receipt_ocr_json_by_source` は ocr_json（raw box）更新用であり structured 値は更新できないため使わない。テストで「承認時のみ structured data が補正後値へ変化し、拒否/キャンセル/差分なし/非topmostでは不変、receipt 行数は常に不変」を固定。 |
 | 実行タイミング | 本 Issue は共有サービス層 = DB 反映境界。CLI/Web UI の対話・HTTP は親 Issue #74 の別 PR で実装。本 Issue のテストはサービス層 API と DB 原子性を対象とする。 |
@@ -64,10 +66,10 @@ CLI / Web が共有できる「template_history 由来の補正計算・承認�
 
 | ファイル | 変更 |
 |----------|------|
-| `app/db.py` | 追加: `apply_approved_correction(...)`（原子的・topmost guard） |
+| `app/db.py` | 追加: `apply_approved_correction_with_receipt(...)`（原子的・topmost guard・①templates ②receipts を単一トランザクション化）。※ PR #76 レビュー [高-3] で approve を単一トランザクションにするため、templates 専用版は必要なら with_receipt 版へ統合 |
 | `app/services/correction_proposal_service.py` | 新規: `CorrectionProposalService`（計算 / build / approve） |
 | `tests/test_correction_proposal_service.py` | 新規: サービス層テスト |
-| `tests/test_db.py` | 追加: `apply_approved_correction` のテスト |
+| `tests/test_db.py` | 追加: `apply_approved_correction_with_receipt` のテスト（含: NULL basis 拒否・高-2） |
 | `tasks/issue_75/plan.md` / `tasks.md` | 本内容を分割保存（task T0） |
 | `specs/template-history-correction-approval-spec.md` | 実装後の仕様書（task T5・任意） |
 | `.hermes/rules/template-history-reference.md` | 補正反映の節を追記（task T5・任意） |
@@ -88,7 +90,7 @@ CLI / Web が共有できる「template_history 由来の補正計算・承認�
 - **補正後値の「正しさ」は保証されない**: 履歴 coords で近傍読取した値が誤っていた場合も承認時に反映される。UI 承認が正しさの担保。共有サービスは「計算→反映」を助けるが値の正誤は判定しない。
 - **同一 receipt の structured data 反映は approve() の責務（承認時のみ）**: 承認時、diff フィールドの補正後値を既存更新経路（`db.add_correction` 相当 / `ReceiptUpdater.update_receipt`）で受信レシートの structured data へ反映する。ファイル（`*-structured_data.json`）と `receipts.normalized_json` の両方の整合に注意（同一値を両方へ）。UI レイヤが「どの値に変えるか」を決めるのではなく、本サービスが計算済みの補正後値を適用する。値の正しさの最終判断は UI 承認が担う。
 - **`search_fields_by_proximity` の閾値**: READ 系の意味で `VALUE_READ_PROXIMITY=50` を使用。LEARN の 20 と混同しない。
-- **coord_basis None のレガシー行**: schema は `NOT NULL DEFAULT 'topmost'` だが、防御として db 関数は `(row["coord_basis"] or "topmost")` で None を topmost 扱いする。build 側は `basis != "topmost"` で None を弾くため「不明」は提案されない。この差は意図的（build=安全側で提案せず、db=行の明示 topmost のみ反映）。
+- **coord_basis None / 不明は反映しない（[高-2] 反映）**: schema は `NOT NULL DEFAULT 'topmost'` だが、防御的に db 関数も `row["coord_basis"] != "topmost"` で None を反映対象外とし、テストで固定する（Issue 受け入れ条件「座標基準不明/非topmost では DB 変更なし」に整合）。build / db の両層で None を topmost 扱いしない（二重防御を実際に担保）。
 - **テストコピペの前提**: tasks.md 内のコピペテストは fixture 実態に合わせて赤→緑で修正する。期待 pass 数は実装着手時に `uv run pytest -q` で実測した baseline を基準に再集計する。
 
 ## Issue #74 / #75 の矛盾（訂正）箇所
@@ -96,12 +98,27 @@ CLI / Web が共有できる「template_history 由来の補正計算・承認�
 この Issue の見直しで判明した #74（親 Issue）と #75 の相違・矛盾を以下に整理する。
 **実装時に #75 を正とし、#74 の文言はこの通りに訂正する前提とすること。**
 
-| # | 矛盾 / 曖昧 | #74 の記述 | #75 の記述 | 訂正（採用） |
-|---|------------|-----------|-----------|--------------|
-| 1 | structured data の変更対象 | 処理フロー 5「はいの場合のみ、承認済みの履歴座標を templates.coords_corrections に反映する」＝ templates のみ。処理フロー 6「いいえの場合 structured data と templates のいずれも変更しない」＝ structured data が変更対象に含まれる含み | スコープ「承認後の structured data の永続化有無と内容を明示し、その決定をテストで固定する」＝ 変更可否を未確定 | **承認時は受信レシートの structured data（name/amount）を補正後値へ更新する**（本 plan）。「いいえ/拒否/キャンセル」では structured data も不変。 |
-| 2 | structured data 更新の経路 | 共通実装要件「process_input_json() の再実行による receipt 二重登録は禁止し、必要な同期は既存更新経路を使う」 | 同文言（既存更新経路を明示しない） | 既存更新経路 = `db.add_correction` 相当（`normalized_json` + `corrections` 行）と `ReceiptUpdater.update_receipt`。**`update_receipt_ocr_json_by_source` は ocr_json（raw box）用なので structured 更新には使わない**（#74/#75 はこの違いを明記しておらず曖昧）。 |
-| 3 | 承認反映の原子性の対象 | 共通実装要件「DB 書き換えは単一トランザクションで行い、templates 更新と履歴スナップショット更新を原子的にすること」 | スコープ「承認時は対象クリニックの templates.coords_corrections を単一トランザクションで更新し、必要な履歴スナップショットを原子的に記録する」 | templates + 履歴スナップショットは同一トランザクション（`apply_approved_correction`）。structured data（②）は別経路（既存更新）で適用。 |
-| 4 | 適用スコープ境界 | 共通実装要件で「CLI / Web が同じ判定・表示内容・反映処理」を求める が UI 実装は別 PR | スコープは共有サービス層（計算・承認・DB反映）のみ | 本 Issue は共有サービス層（`CorrectionProposalService` + db）を実装。CLI 承認 UI / Web 承認 UI は親 Issue #74 の別 PR（#75 スコープ外）。 |
+| # | 矛盾 / 曖昧 | #74 の記述 | 校正後 #75 / 採用 | 備考 |
+|---|------------|-----------|-------------------|------|
+| 1 | templates 更新の要否 | 処理フロー 5「はいの場合のみ、承認済みの履歴座標を templates.coords_corrections に反映する」＝ templates 更新あり。受け入れ条件「承認時の更新はトランザクションで原子的」 | **templates 更新を必要と確定**（2026-12-08 Issue 校正で取り消し線を解除）。承認時は ①templates.coords_corrections + 履歴スナップショット（単一トランザクション）と ②structured data の両方を反映。 | PR #76 レビュー [高-1] の結論。templates 更新を削らず両対応とする。 |
+| 2 | structured data の変更対象 | 処理フロー 6「いいえの場合 structured data と templates のいずれも変更しない」＝ structured data が変更対象に含まれる含み | **承認時は受信レシートの structured data（name/amount）を補正後値へ更新**。「いいえ/拒否/キャンセル」では structured data も不変。 | 決定 #75 スコープ「承認時は structured data も補正後値へ更新」を反映。 |
+| 3 | structured data 更新の経路 | 共通実装要件「必要 な同期は既存更新経路を使う」 | 既存更新経路 = `db.add_correction` 相当（`normalized_json` + `corrections` 行）。**`update_receipt_ocr_json_by_source` は ocr_json（raw box）用なので structured 更新には使わない**。 | 決定 #75 スコープ「db.add_correction 相当に特定」を反映。 |
+| 4 | 承認反映の原子性の対象 | 共通実装要件「DB 書き換えは単一トランザクションで行い、templates 更新と履歴スナップショット更新を原子的にすること」 | templates + 履歴スナップショットは同一トランザクション（`apply_approved_correction`）。structured data（②）は既存経路で適用。 | 高-3（approve の非原子的部分反映）は実装時の対応課題。 |
+| 5 | 適用スコープ境界 | 共通実装要件で「CLI / Web が同じ判定・表示内容・反映処理」を求める が UI 実装は別 PR | 本 Issue は共有サービス層（`CorrectionProposalService` + db）のみ。CLI 承認 UI / Web 承認 UI は親 Issue #74 の別 PR。 | 不変。 |
 
-※ 「矛盾がある」わけではなく「#74 は未確定のまま残し、#75 が固定すべき」箇所が 1, 2 と実質同じである。本 plan では 1, 2 を明示的に固定した。
-※ `tasks/issue_75/plan.md` / `tasks.md` は上記訂正を反映済み（本節追加）である。
+※ 2026-12-08: PR #76 レビュー [高-1] により「templates 更新必要」を確定し、Issue #75 本文を校正した。
+  本 plan はこの決定に従う（templates 更新を削る案は不採用）。
+※ レビュー同時指摘（本 plan で扱う範囲）:
+  - **高-2**: db 層の topmost ガードを `(row["coord_basis"] or "topmost") != "topmost"` から
+    `row["coord_basis"] != "topmost"` に変更し、NULL（基準不明）を反映せずテストで固定する（Issue 受け入れ条件に整合）。
+  - **高-3**: approve() の ①templates 更新と ②structured 更新を同一トランザクションにまとめる（または失敗時の戻り値を固定）。部分反映を防ぐ。
+  - **中-4 / 中-5 / 低-6 / 低-7**: `_load_history` のデッドコード、型不正の無言空結果、補間なし f-string、PR 本文不備。実装時に低〜中優先で対応。
+
+## PR #76 レビュー反映（2026-12-08）※本節は Issue / plan / tasks の校正記録
+
+- **[高-1] 解決済み**: Issue #75 本文を校正（templates 更新必要を確定・取り消し線解除）。plan/tasks は元から
+  templates 更新前提のため実装内容は一致（本節を追加）。
+- **[高-2] 対応含む**: tasks.md T1 の `apply_approved_correction` 実装に「NULL を topmost 扱いしない」ガードへ修正する
+  旨を反映すること（下記「実装時の整合」参照）。
+- **[高-3] 対応含む**: tasks.md T4 の approve に「①と②を同一トランザクション or 失敗時戻り値固定」を反映すること。
+- **残対応（高-2 / 高-3 / 中-4 / 中-5 / 低-6 / 低-7）**: 実装フェーズで tasks.md の該当タスクに組み込み済みか確認する。
