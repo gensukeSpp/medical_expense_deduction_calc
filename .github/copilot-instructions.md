@@ -104,6 +104,11 @@ the existing database update path instead.
 
 - Prefer the service/repository boundary already in `app/services/` and `app/db.py` instead of embedding DB logic in the web UI or parser layer.
 - Keep CLI behavior centralized in `app/args.py`; when adding options, follow the existing `--watch`, `--input-json`, `--serve`, and `--db-path` patterns.
+- Route Web-only mutations through `WatchController`; its non-blocking `_scan_lock` serializes scan state with folder, database,
+  preprocessing, and image-upload changes. Do not mutate watch state directly from FastAPI handlers.
+- `app/web/server.py` should remain a thin route/DI boundary. Put receipt updates in `ReceiptUpdater`,
+  coordinate feedback in `OCRCoordinateService`, template basis changes in `TemplateAdminService`, and monthly JSON
+  operations in `ReceiptListService`.
 - `docs/schema.sql` is the source of truth for SQLite structure; implement schema evolution through the idempotent migrations in `app/db_migrations.py`.
 - When changing schema, update `docs/schema.sql` and `app/db_migrations.py` together. Keep SQLite foreign-key enforcement enabled,
   make migrations idempotent, and preserve the existing database file in tests and Web uploads.
@@ -111,6 +116,9 @@ the existing database update path instead.
   `{stem}_{mtime}-raw_data.preprocessed.json`, and
   `{stem}_{mtime}-structured_data.json`. Raw JSON and structured JSON have different
   roles and must not be reused as substitutes for one another.
+- Preserve raw promotion semantics: only a successful preprocessed OCR result should be promoted through
+  `app/raw_switch.py::promote_preprocessed_raw()`, retaining the first original as
+  `*-raw_data.previous.json`. Do not bypass promotion in `process_input_json()`.
 - Tests must not write to the repository's real `data/` directory. `tests/conftest.py` redirects `WatchController.DATA_DIR` and fails if `data/` changes; use temporary paths and the existing fixtures.
 - Use `tmp_path`/`tmp_path_factory` and the existing database fixtures for SQLite tests. The shared
   autouse fixture is designed to catch accidental writes to the repository's real `data/` directory.
@@ -157,6 +165,8 @@ uv run pytest tests/test_coord_normalizer.py tests/test_date_anchor.py tests/tes
 uv run pytest tests/test_image_preprocessing.py tests/test_ocr_pipeline.py -q
 uv run pytest tests/test_web.py tests/test_watch_controller.py tests/test_watcher_integration.py -q
 uv run pytest tests/test_calc.py tests/test_migrations.py tests/test_db.py -q
+uv run pytest tests/test_args.py tests/test_receipt_processor.py tests/test_image_processing_service.py -q
+uv run pytest tests/test_raw_switch.py tests/test_template_history_reference.py tests/test_coordinate_service.py -q
 uv run pytest tests/test_normalization.py::test_parse_amount_numeric -v
 uv run pytest -k "test_parse" -v
 ```
