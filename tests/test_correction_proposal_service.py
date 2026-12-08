@@ -1,0 +1,360 @@
+"""Issue #75: 補正計算・承認判定・DB反映のサービス層テスト。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from app.db_migrations import run_migrations
+
+SCHEMA_PATH = "docs/schema.sql"
+
+
+@pytest.fixture
+def temp_db(tmp_path: Path) -> Path:
+    """スキーマ適用済みの一時 DB ファイルを返す（tests/test_db.py に倣う）。"""
+    db_file = tmp_path / "test_db.sqlite3"
+    run_migrations(db_file, SCHEMA_PATH)
+    return db_file
+
+
+def _box(y0: int, y1: int) -> list:
+    """4点 box [[x,y],...]（x は 0-100、y は y0-y1 の範囲）。"""
+    return [[0, y0], [100, y0], [100, y1], [0, y1]]
+
+
+def _entry(text: str, y0: int, y1: int) -> dict:
+    return {"text": text, "confidence": 0.9, "box": _box(y0, y1)}
+
+
+# ── T2: compute_corrections（純関数） ─────────────────────────────
+
+
+def test_compute_corrections_returns_diff_fields_only():
+    """差分のあるフィールドだけ返す。name は normalize_text、amount は parse_amount で比較する。
+
+    計画文書のコピペテスト（amount 3800 vs "3,800円"）は「同一値→補正対象外」の
+    判定則と矛盾するため、実差のある 3500 vs 3,800円(=3800) に修正している。
+    """
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService()
+    ocr = [_entry("山田太郎", 100, 110), _entry("3,800円", 15, 25)]
+    structured = {"name": "山田", "amount": 3500}
+    history = {"version": 3, "coords_corrections": {"name": _box(100, 110), "amount": _box(15, 25)}}
+
+    out = svc.compute_corrections(ocr, structured, history)
+    assert set(out.keys()) == {"name", "amount"}
+    assert out["name"] == {"before": "山田", "after": "山田太郎"}
+    assert out["amount"] == {"before": 3500, "after": 3800}
+
+
+def test_compute_corrections_name_only():
+    """name のみ差分があるとき（amount は同一）は name だけを含む。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService()
+    ocr = [_entry("山田太郎", 100, 110), _entry("3,800円", 15, 25)]
+    structured = {"name": "", "amount": 3800}
+    history = {"version": 3, "coords_corrections": {"name": _box(100, 110), "amount": _box(15, 25)}}
+
+    out = svc.compute_corrections(ocr, structured, history)
+    assert set(out.keys()) == {"name"}
+
+
+def test_compute_corrections_no_diff_returns_empty():
+    """現値と補正後値が同一のフィールドは差分なし（空 dict）を返す。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService()
+    ocr = [_entry("山田", 100, 110), _entry("3,800円", 15, 25)]
+    structured = {"name": "山田", "amount": 3800}
+    history = {"version": 3, "coords_corrections": {"name": _box(100, 110), "amount": _box(15, 25)}}
+
+    assert svc.compute_corrections(ocr, structured, history) == {}
+
+
+def test_compute_corrections_ignores_field_without_coords_or_value():
+    """履歴 coords に無いフィールドや近傍読取で値_None のフィールドは対象外。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService()
+    ocr = [_entry("山田", 100, 110)]
+    structured = {"name": "山田", "amount": 3800}
+
+    # 履歴 coords に name=None（box 無し）、amount の box も無い
+    history = {"version": 3, "coords_corrections": {"name": None}}
+    assert svc.compute_corrections(ocr, structured, history) == {}
+
+    # amount の box はあるが閾値内に OCR エントリが無い（遠方）→ 抽出値 None → 対象外
+    history_far = {"version": 3, "coords_corrections": {"amount": _box(5000, 5010)}}
+    assert svc.compute_corrections(ocr, structured, history_far) == {}
+
+
+# ── T3: build_proposal（承認判定 + topmost ガード） ───────────────
+
+
+def test_build_proposal_none_when_no_history_or_anomaly():
+    """#64 判定（df_check）が None（異常なし・履歴なし・対象不一致）のとき提案しない。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService(df_check=lambda *a, **k: None)
+    out = svc.build_proposal([], {"name": "山田", "clinic": "X", "amount": 3800}, "/tmp/x.db")
+    assert out is None
+
+
+def test_build_proposal_none_when_clinic_not_found():
+    """クリニック名が DB に見つからなければ提案しない（read-only 解決、INSERT しない）。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: None,
+    )
+    entry = _entry("山田太郎", 100, 110)
+    out = svc.build_proposal([entry], {"name": "", "clinic": "不明医院", "amount": 3800}, "/tmp/x.db")
+    assert out is None
+
+
+def test_build_proposal_none_when_non_topmost_template():
+    """coord_basis が date なら、補正候補ができても提案しない（ガードが None を返す）。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "date",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    out = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, "/tmp/x.db")
+    assert out is None
+
+
+def test_build_proposal_none_when_basis_unknown():
+    """coord_basis が不明（None）なら提案しない — 安全側（build は None を弾く）。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: None,
+    )
+    entry = _entry("山田太郎", 100, 110)
+    out = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, "/tmp/x.db")
+    assert out is None
+
+
+def test_build_proposal_none_when_no_diff():
+    """現値と補正後値に差分がなければ提案しない（補正候補なし）。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    # structured name が補正後値と同一 → 差分なし
+    out = svc.build_proposal([entry], {"name": "山田太郎", "clinic": "X", "amount": 3800}, "/tmp/x.db")
+    assert out is None
+
+
+def test_build_proposal_none_when_inputs_invalid():
+    """db_path / structured / クリニック名が欠けていれば提案しない。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService(df_check=lambda *a, **k: {"version": 1, "coords_corrections": {}})
+    assert svc.build_proposal([], {"name": "山田"}, None) is None
+    assert svc.build_proposal([], {}, "/tmp/x.db") is None
+    assert svc.build_proposal([], {"clinic": ""}, "/tmp/x.db") is None
+
+
+def test_build_proposal_returns_proposal_with_diffs():
+    """異常 + topmost + 差分が揃っていれば補正提案を返す（approved_coords 含む）。"""
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    out = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, "/tmp/x.db")
+    assert out is not None
+    assert out["clinic"] == "X"
+    assert out["clinic_id"] == "c1"
+    assert out["history"] == history
+    assert set(out["corrections"].keys()) == {"name"}
+    assert out["corrections"]["name"]["before"] == ""
+    assert out["corrections"]["name"]["after"] == "山田太郎"
+    assert out["approved_coords"] == {"name": _box(100, 110)}
+
+
+# ── T4: approve（DB 反映統合 + structured data 更新） ─────────────
+
+
+def test_approve_updates_templates_and_structured(temp_db, tmp_path):
+    """承認で templates 更新・履歴スナップショット追加・受信レシートの structured data
+    （receipts.normalized_json / ファイル）が diff フィールドの補正後値へ更新される。
+
+    approve 前に DB は何も変わらない。receipt 行数は増えない（二重登録しない）。
+    """
+    from app.db import get_db_connection, insert_receipt, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    # add_correction / template_history.receipt_id FK のため承認対象 receipt を先に登録する。
+    insert_receipt(temp_db, "R1", "/images/R1.jpg", None, {"name": "", "amount": 3800})
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    proposal = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, temp_db)
+    assert proposal is not None
+    proposal["receipt_id"] = "R1"
+    structured_path = tmp_path / "R1-structured_data.json"
+    structured_path.write_text(
+        json.dumps({"name": "", "clinic": "X", "amount": 3800}, ensure_ascii=False), encoding="utf-8"
+    )
+    proposal["structured_data_path"] = str(structured_path)
+
+    # 承認前: templates 不変・履歴なし・structured ファイルは旧値
+    with get_db_connection(temp_db) as conn:
+        assert (
+            conn.execute("SELECT coords_corrections FROM templates WHERE id='t1'").fetchone()[0] == '{"name": "OLD"}'
+        )
+        pre = conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"]
+        pre_receipts = conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"]
+    assert json.loads(structured_path.read_text(encoding="utf-8"))["name"] == ""
+
+    assert svc.approve(proposal, temp_db) is True
+
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT version, coords_corrections FROM templates WHERE id='t1'").fetchone()
+        post = conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"]
+        post_receipts = conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"]
+        r = conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()
+        snap = conn.execute(
+            "SELECT change_reason, receipt_id FROM template_history ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    assert t["version"] == 2
+    assert json.loads(t["coords_corrections"]) == {"name": _box(100, 110)}
+    assert post == pre + 1  # 承認時スナップショットのみ追加
+    assert snap["change_reason"] == "template_history_approval"
+    assert snap["receipt_id"] == "R1"  # スナップショットは承認 receipt を記録
+    assert post_receipts == pre_receipts  # receipt 行は増えない（二重登録しない）
+    # 受信レシートの structured data は補正後値へ更新される（ファイルと normalized_json の両方）
+    data = json.loads(structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田太郎"
+    assert data["amount"] == 3800  # 差分なしフィールドは不変
+    assert json.loads(r[0])["name"] == "山田太郎"
+
+
+def test_approve_noop_when_receipt_or_structured_invalid(temp_db):
+    """receipt_id / structured_data_path の欠落は no-op（False）で例外なく何も変えない。"""
+    from app.db import get_db_connection, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    proposal = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, temp_db)
+    assert proposal is not None
+    # receipt_id も structured_data_path も無い → approve は何も変えない
+    ok = svc.approve(proposal, temp_db)
+    assert ok is False
+    with get_db_connection(temp_db) as conn:
+        assert (
+            conn.execute("SELECT coords_corrections FROM templates WHERE id='t1'").fetchone()[0] == '{"name": "OLD"}'
+        )
+        assert conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"] == 0
+
+
+def test_approve_noop_when_receipt_row_missing(temp_db, tmp_path):
+    """receipt_id が指す receipt 行が存在しなければ no-op（False）。templates も変えない。"""
+    from app.db import get_db_connection, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    proposal = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, temp_db)
+    assert proposal is not None
+    proposal["receipt_id"] = "GHOST"  # 存在しない receipt
+    proposal["structured_data_path"] = str(tmp_path / "R1-structured_data.json")
+    assert svc.approve(proposal, temp_db) is False
+    with get_db_connection(temp_db) as conn:
+        assert (
+            conn.execute("SELECT coords_corrections FROM templates WHERE id='t1'").fetchone()[0] == '{"name": "OLD"}'
+        )
+        assert conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"] == 0
+
+
+def test_reject_leaves_db_unchanged(temp_db):
+    """拒否（approve を呼ばない）場合は DB 不変＝サービス層は黙って変更しない。"""
+    from app.db import get_db_connection
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    svc = CorrectionProposalService()
+    # build_proposal 自体が DB を書換えないことを確認（履歴無しで None、例外なし）
+    assert svc.build_proposal([], {"name": "", "clinic": "X", "amount": 3800}, temp_db) is None
+    with get_db_connection(temp_db) as conn:
+        assert conn.execute("SELECT COUNT(*) AS c FROM templates").fetchone()["c"] == 0
+        assert conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"] == 0
+        assert conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"] == 0
+
+
+def test_approve_does_not_rerun_process_input_json(temp_db, tmp_path):
+    """承認処理が process_input_json を再実行せず receipt を二重登録しない。"""
+    from unittest.mock import patch
+
+    from app.db import get_db_connection, insert_receipt, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(temp_db, "R1", "/images/R1.jpg", None, {"name": ""})
+    structured_path = tmp_path / "R1-structured_data.json"
+    structured_path.write_text(json.dumps({"name": ""}, ensure_ascii=False), encoding="utf-8")
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    proposal = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, temp_db)
+    assert proposal is not None
+    proposal["receipt_id"] = "R1"
+    proposal["structured_data_path"] = str(structured_path)
+
+    with patch("app.structural_parser.process_input_json") as m:
+        assert svc.approve(proposal, temp_db) is True
+    m.assert_not_called()
+    with get_db_connection(temp_db) as conn:
+        assert conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"] == 1
