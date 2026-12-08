@@ -482,6 +482,118 @@ def test_apply_approved_correction_rejects_non_topmost(temp_db: Path) -> None:
     assert n_hist == 0  # スナップショットも挿入されない
 
 
+def test_apply_approved_correction_rejects_null_basis(tmp_path: Path) -> None:
+    """coord_basis が NULL（基準不明）でも topmost 扱いせず反映しない（PR #76 [高-2]）。
+
+    実運用スキーマは NOT NULL DEFAULT 'topmost' のため、ガードを検証できるよう
+    coord_basis を NULL 許容にした最小スキーマの DB を作る（防御層の単体検証）。
+    """
+    sqlite3_db = tmp_path / "nullable_basis.sqlite3"
+
+    def _create() -> None:
+        with get_db_connection(sqlite3_db) as conn:  # type: ignore[arg-type]
+            conn.execute(
+                "CREATE TABLE clinics (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.execute(
+                "CREATE TABLE templates (id TEXT PRIMARY KEY, clinic_id TEXT NOT NULL, version INTEGER NOT NULL, "
+                "coords_corrections TEXT, coord_basis TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.execute(
+                "CREATE TABLE template_history (id TEXT PRIMARY KEY, template_id TEXT NOT NULL, clinic_id TEXT NOT NULL, "
+                "version INTEGER NOT NULL, coords_corrections TEXT, changed_fields TEXT, change_reason TEXT, "
+                "receipt_id TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.execute("INSERT INTO clinics (id, name) VALUES ('c1', 'X')")
+            conn.execute(
+                "INSERT INTO templates (id, clinic_id, version, coords_corrections, coord_basis) VALUES ('t1', 'c1', 1, ?, NULL)",
+                ('{"name": "A"}',),
+            )
+
+    _create()
+
+    from app.db import apply_approved_correction
+
+    assert apply_approved_correction(sqlite3_db, "c1", {"name": "B"}, changed_fields=["name"]) is False
+
+    with get_db_connection(sqlite3_db) as conn:  # type: ignore[arg-type]
+        t = conn.execute("SELECT coords_corrections, coord_basis FROM templates WHERE id='t1'").fetchone()
+        n_hist = conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"]
+    assert t["coord_basis"] is None
+    assert t["coords_corrections"] == '{"name": "A"}'
+    assert n_hist == 0  # スナップショットも挿入されない
+
+
+def test_apply_approved_correction_with_receipt_atomic(temp_db: Path) -> None:
+    """①templates と ②receipts(normalized_json+corrections) が同一トランザクションで反映される。"""
+    from app.db import apply_approved_correction_with_receipt
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(temp_db, "R1", "/x/R1.jpg", None, {"name": ""})
+
+    ok = apply_approved_correction_with_receipt(
+        temp_db,
+        "c1",
+        {"name": [[0, 100, 10, 110]]},
+        changed_fields=["name"],
+        receipt_id="R1",
+        structured_updates={"name": {"before": "", "after": "山田太郎"}},
+    )
+    assert ok is True
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT version, coords_corrections FROM templates WHERE id='t1'").fetchone()
+        assert t["version"] == 2
+        assert json.loads(t["coords_corrections"]) == {"name": [[0, 100, 10, 110]]}
+        # 履歴スナップショット（承認前 coords）が 1 件追加
+        hist = conn.execute("SELECT coords_corrections, change_reason FROM template_history").fetchone()
+        assert json.loads(hist[0]) == {"name": "OLD"}
+        assert hist[1] == "template_history_approval"
+        # receipts.normalized_json 更新
+        r = conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()
+        assert json.loads(r[0])["name"] == "山田太郎"
+        # corrections 行挿入
+        corr = conn.execute(
+            "SELECT field_name, old_value, new_value FROM corrections WHERE receipt_id='R1'"
+        ).fetchall()
+        assert len(corr) == 1
+        assert corr[0]["field_name"] == "name"
+        assert corr[0]["old_value"] == ""
+        assert corr[0]["new_value"] == "山田太郎"
+
+
+def test_apply_approved_correction_with_receipt_rolls_back_on_failure(temp_db: Path) -> None:
+    """② の適用が失敗すると ①templates 更新も巻き戻る（単一 Tx、PR #76 [高-3]）。
+
+    structured_updates のフィールドに after が無いと ValueError になり、同一 Tx により
+    先に実行された templates 更新 + 履歴スナップショットもロールバックすることを検証する。
+    """
+    from app.db import apply_approved_correction_with_receipt
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(temp_db, "R1", "/x/R1.jpg", None, {"name": ""})
+
+    with pytest.raises(ValueError, match="Invalid structured update for field: name"):
+        apply_approved_correction_with_receipt(
+            temp_db,
+            "c1",
+            {"name": [[0, 100, 10, 110]]},
+            changed_fields=["name"],
+            receipt_id="R1",
+            structured_updates={"name": {"before": ""}},  # after 欠如 → ValueError
+        )
+    # ① も巻き戻る（templates 不変・履歴 0・corrections 0）
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT version, coords_corrections FROM templates WHERE id='t1'").fetchone()
+        assert t["version"] == 1
+        assert t["coords_corrections"] == '{"name": "OLD"}'
+        assert conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"] == 0
+        assert conn.execute("SELECT COUNT(*) AS c FROM corrections").fetchone()["c"] == 0
+        r = conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()
+        assert json.loads(r[0]) == {"name": ""}
+
+
 def test_apply_approved_correction_no_template_noop(temp_db: Path) -> None:
     """テンプレ未学習クリニックは no-op（False）で例外を投げず、行を作らない。"""
     from app.db import apply_approved_correction

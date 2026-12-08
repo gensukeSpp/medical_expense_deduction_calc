@@ -200,6 +200,43 @@ def test_build_proposal_returns_proposal_with_diffs():
 # ── T4: approve（DB 反映統合 + structured data 更新） ─────────────
 
 
+def test_approve_returns_false_when_structured_file_write_fails(temp_db, tmp_path, monkeypatch):
+    """structured_data.json ファイル反映失敗時は False（部分反映を戻り値で区別，PR #76 [高-3]）。
+
+    DB（templates / normalized_json）は既に更新済み（適用は成功）だが、ファイル書き込みが
+    失敗した場合に approve が False を返すことを固定する。
+    """
+    import app.services.correction_proposal_service as svc_mod
+    from app.db import get_db_connection, insert_receipt, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(temp_db, "R1", "/x/R1.jpg", None, {"name": ""})
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+    proposal = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, temp_db)
+    assert proposal is not None
+    proposal["receipt_id"] = "R1"
+    structured_path = tmp_path / "R1-structured_data.json"
+    structured_path.write_text(json.dumps({"name": ""}, ensure_ascii=False), encoding="utf-8")
+    proposal["structured_data_path"] = str(structured_path)
+
+    # ファイル書き込みが失敗するよう monkeypatch（False を返す）
+    monkeypatch.setattr(svc_mod, "_apply_structured_file", lambda *a, **k: False)
+    assert svc.approve(proposal, temp_db) is False
+    # DB 側は更新済み（ファイル失敗は「部分反映リスク」を戻り値で示す）
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()
+        assert t["version"] == 2
+
+
 def test_approve_updates_templates_and_structured(temp_db, tmp_path):
     """承認で templates 更新・履歴スナップショット追加・受信レシートの structured data
     （receipts.normalized_json / ファイル）が diff フィールドの補正後値へ更新される。

@@ -23,7 +23,6 @@ LOG = logging.getLogger("correction_proposal_service")
 
 # 注入関数の型
 DiffCheck = Callable[..., Optional[Mapping[str, Any]]]
-HistoryLoader = Callable[[Any, str], Optional[Mapping[str, Any]]]
 BasisLoader = Callable[[Any, str], Optional[str]]
 ClinicLookup = Callable[[Any, str], Optional[str]]
 
@@ -34,7 +33,6 @@ class CorrectionProposalService:
     def __init__(
         self,
         df_check: Optional[DiffCheck] = None,
-        db_load_history: Optional[HistoryLoader] = None,
         db_load_basis: Optional[BasisLoader] = None,
         db_clinic_lookup: Optional[ClinicLookup] = None,
         log: Optional[Callable[[str], None]] = None,
@@ -45,7 +43,6 @@ class CorrectionProposalService:
             df_check: #64 の異常判定 + 履歴参照を返す callable（既定は
                 TemplateHistoryReferenceChecker.check。入力: ocr_entries, structured, db_path。
                 異常なし・対象不一致・履歴なしの場合は None を返す）。
-            db_load_history: clinic_id から最新 template_history を取得（テスト注入用）。
             db_load_basis: clinic_id から最新テンプレの coord_basis を取得（テスト注入用）。
             db_clinic_lookup: クリニック名から ID を取得（テスト注入用。read-only）。
             log: ログ用コールバック。
@@ -55,7 +52,6 @@ class CorrectionProposalService:
 
             df_check = TemplateHistoryReferenceChecker(log=log).check
         self._df_check = df_check
-        self._db_load_history = db_load_history
         self._db_load_basis = db_load_basis
         self._db_clinic_lookup = db_clinic_lookup
         self._log = log or LOG.info
@@ -87,6 +83,9 @@ class CorrectionProposalService:
         """
         coords = history.get("coords_corrections") or {}
         if not isinstance(coords, Mapping):
+            # 履歴 coords が想定外の型（例: JSON 文字列のまま）は無言で差分なし扱いにせず通知する
+            # （PR #76 レビュー [中-5]。通常は get_latest_template_history_by_clinic が decode 済み dict を返す）。
+            LOG.debug("compute_corrections: coords_corrections is not a Mapping: %r", type(coords).__name__)
             return {}
         field_box_map = {f: coords.get(f) for f in ("name", "amount") if coords.get(f) is not None}
         if not field_box_map:
@@ -133,18 +132,6 @@ class CorrectionProposalService:
         tpl = get_latest_template_by_clinic(db_path, clinic_id)
         return (tpl or {}).get("coord_basis")
 
-    def _load_history(self, db_path: Any, clinic_id: str) -> Optional[Mapping[str, Any]]:
-        """clinic_id から最新 template_history を返す（read-only）。
-
-        UI 層（親 Issue #74）やテストからの利用を想定した DI シーム。
-        build_proposal の履歴は既定で df_check（#64 check 相当）の戻り値を使う。
-        """
-        if self._db_load_history:
-            return self._db_load_history(db_path, clinic_id)
-        from app.db import get_latest_template_history_by_clinic
-
-        return get_latest_template_history_by_clinic(db_path, clinic_id)
-
     def build_proposal(
         self,
         ocr_entries: Sequence[dict[str, Any]],
@@ -179,7 +166,7 @@ class CorrectionProposalService:
             return None
         basis = self._load_basis(db_path, clinic_id)
         # build 側は topmost 明示のみ通す（None=不明も安全側に弾く）。
-        # db 側 apply_approved_correction は (coord_basis or "topmost") で扱う非対称は意図的。
+        # db 側 apply_approved_correction も同様に None を topmost 扱いしない（PR #76 [高-2]）。
         if basis != "topmost":
             return None
         corrections = self.compute_corrections(ocr_entries, structured, history)
@@ -199,17 +186,16 @@ class CorrectionProposalService:
     def approve(self, proposal: Optional[Mapping[str, Any]], db_path: Any) -> bool:
         """承認済み proposal を DB へ原子的に反映し、structured data を更新する。
 
-        反映対象は ①templates.coords_corrections（+ 履歴スナップショット、
-        apply_approved_correction の単一トランザクション・topmost ガード）と
+        反映対象は ①templates.coords_corrections（+ 履歴スナップショット）と
         ②承認した受信レシートの structured data（diff フィールドの補正後値）の両方。
-        ②は既存の receipt 更新経路を使う（add_correction で receipts.normalized_json /
-        corrections 行、ファイルは write_json_atomic）。process_input_json は
-        再実行しない（receipt 二重登録禁止）。
+        ① と ② は単一トランザクション（apply_approved_correction_with_receipt）で適用し、
+        **部分反映を防ぐ**（PR #76 レビュー [高-3]。templates 更新が受けられなければ
+        structured も更新されない）。③structured_data.json ファイル反映は DB 外のため
+        別ステップとし、**失敗時は False を返す**（DB は更新済みであることを呼び出し側へ示す）。
+        process_input_json は再実行しない（receipt 二重登録禁止）。
 
         proposal に receipt_id / structured_data_path が無い、または receipt 行・
         structured ファイルが存在しない場合は何も反映しない（False）。
-        apply_approved_correction が False（テンプレ無し / 非 topmost）のときも
-        structured data を更新しない（両者は連動）。
 
         Args:
             proposal: build_proposal の戻り値（UI 層が receipt_id と
@@ -217,7 +203,7 @@ class CorrectionProposalService:
             db_path: SQLite パス。
 
         Returns:
-            反映成功なら True。proposal 無効・対象欠落・ガード拒否なら False。
+            反映成功なら True。proposal 無効・対象欠落・ガード拒否・ファイル反映失敗なら False。
         """
         if not proposal:
             return False
@@ -230,10 +216,10 @@ class CorrectionProposalService:
             return False
         # 承認対象の受信レシート（反映対象②）が特定できなければ no-op。
         if not receipt_id or not structured_path:
-            self._log(f"[correction_proposal] approve skipped: receipt_id / structured_data_path missing")
+            self._log("[correction_proposal] approve skipped: receipt_id / structured_data_path missing")
             return False
 
-        from app.db import add_correction, apply_approved_correction, get_receipt
+        from app.db import apply_approved_correction_with_receipt, get_receipt
 
         # 事前検証: receipt 行と structured ファイルの存在（部分反映を避ける）。
         if get_receipt(db_path, str(receipt_id)) is None:
@@ -243,32 +229,27 @@ class CorrectionProposalService:
             self._log(f"[correction_proposal] approve skipped: structured file missing: {structured_path}")
             return False
 
-        applied = apply_approved_correction(
+        # ①templates 更新 + ②receipts 更新 を単一トランザクションで適用。
+        # ② 適用時のエラーは同一 Tx により ① も巻き戻る（apply_approved_correction_with_receipt が
+        # ValueError を伝播させる。呼び出し側で値を反映しない安全側にする）。
+        applied = apply_approved_correction_with_receipt(
             db_path,
             str(clinic_id),
             approved_coords,
             changed_fields=list(corrections.keys()),
             history_reason="template_history_approval",
             receipt_id=str(receipt_id),
+            structured_updates=dict(corrections),
         )
         if not applied:
             # テンプレ未学習 / 非 topmost → 反映しない（structured data も更新しない）。
             return False
 
-        # ② 受信レシートの structured data を補正後値へ更新（既存経路）。
-        for field, diff in corrections.items():
-            before = diff.get("before")
-            after = diff.get("after")
-            add_correction(
-                db_path,
-                str(receipt_id),
-                field,
-                old_value=None if before is None else str(before),
-                new_value=None if after is None else str(after),
-            )
+        # ③ structured_data.json ファイル反映（DB 外・別ステップ）。失敗は戻り値で区別する。
         if not _apply_structured_file(structured_path, corrections):
-            # DB は更新済み。ファイル反映の失敗は警告のみ（best-effort）。
-            self._log(f"[correction_proposal] structured file update failed: {structured_path}")
+            # DB（templates / receipts）は既に commit 済み。部分反映のリスクを戻り値 False で示す。
+            self._log(f"[correction_proposal] approve: DB updated but structured file failed: {structured_path}")
+            return False
         return True
 
 

@@ -719,11 +719,9 @@ def apply_approved_correction(
 ) -> bool:
     """承認済み補正座標を clinic の最新テンプレートへ原子的に反映する（Issue #75）。
 
-    単一トランザクションで、①最新テンプレ参照 → ②topmost でなければ中断（無変更）→
-    ③承認前 coords を template_history にスナップショット挿入 → ④templates を
-    approved_coords と version+1 で UPDATE する。承認元の template_history 行は
-    変更・削除しない。ADR 001 に従い coord_basis が topmost と確認できない場合は
-    反映しない（date 基準への変換は行わない）。
+    ``apply_approved_correction_with_receipt`` の構造化データ更新を伴わない薄いラッパー
+    （templates 更新 + 履歴スナップショットのみ、単一トランザクション）。details は
+    そちらの docstring を参照。
 
     Args:
         db_path: SQLite パス。
@@ -735,6 +733,49 @@ def apply_approved_correction(
 
     Returns:
         True で反映成功。テンプレ未学習または coord_basis が topmost でない場合は False。
+    """
+    return apply_approved_correction_with_receipt(
+        db_path,
+        clinic_id,
+        approved_coords,
+        changed_fields=changed_fields,
+        history_reason=history_reason,
+        receipt_id=receipt_id,
+        structured_updates=None,
+    )
+
+
+def apply_approved_correction_with_receipt(
+    db_path: str | Path,
+    clinic_id: str,
+    approved_coords: Dict[str, Any],
+    changed_fields: list[str] | None = None,
+    history_reason: str = "template_history_approval",
+    receipt_id: str | None = None,
+    structured_updates: Dict[str, Dict[str, Any]] | None = None,
+) -> bool:
+    """承認済み補正を①テンプレート座標（+履歴スナップショット）と②受信レシートの structured data へ、単一トランザクションで反映する（Issue #75, PR #76 [高-3]）。
+
+    同一 ``with conn`` 内で: ①最新テンプレ参照 → ②coord_basis が topmost でない（date/NULL）なら
+    中断（無変更）→ ③承認前 coords を template_history にスナップショット挿入 → ④templates を
+    approved_coords と version+1 で UPDATE。receipt_id と structured_updates が指定されていれば、
+    同じ接続で receipts.normalized_json の diff フィールド更新 + corrections 行挿入まで行う
+    （部分反映を防ぐ）。承認元の template_history 行は変更・削除しない。ADR 001 に従い
+    date/topmost 変換は行わない。
+
+    Args:
+        db_path: SQLite パス。
+        clinic_id: 対象クリニック ID。
+        approved_coords: 反映する coords_corrections dict（承認済み履歴座標）。
+        changed_fields: history に記録する変更フィールド名。None なら approved_coords のキー。
+        history_reason: 挿入する history スナップショットの理由（既定 'template_history_approval'）。
+        receipt_id: この承認に関連する receipt ID（任意。structured 更新は receipt 併用時のみ）。
+        structured_updates: {field: {"before": …, "after": …}} の補正案。None/None なら
+            receipts 更新を伴わない。receipt 行が存在しない場合は ValueError（全体ロールバック）。
+
+    Returns:
+        True で反映成功。テンプレ未学習または coord_basis が topmost でない場合は False。
+        ② 適用中の ValueError は例外として伝播（同一 Tx により ① も巻き戻る）。
     """
     conn = get_db_connection(db_path)
     try:
@@ -750,9 +791,10 @@ def apply_approved_correction(
                 (clinic_id,),
             )
             row = cursor.fetchone()
-            # coord_basis 不明（None）のレガシー行は防御的に topmost 扱い（schema は
-            # NOT NULL DEFAULT 'topmost' のため通常 None にはならない）。
-            if row is None or (row["coord_basis"] or "topmost") != "topmost":
+            # coord_basis 不明（None）は topmost 扱いしない（PR #76 レビュー [高-2]）。
+            # Issue 受け入れ条件「座標基準不明/非 topmost では DB を変更しない」および
+            # ADR 001「topmost と確認できない場合は反映しない」に従い厳密に判定する。
+            if row is None or row["coord_basis"] != "topmost":
                 return False
 
             old_coords = json.loads(row["coords_corrections"]) if row["coords_corrections"] else {}
@@ -785,6 +827,57 @@ def apply_approved_correction(
                 "UPDATE templates SET coords_corrections = ?, version = ? WHERE id = ?",
                 (json.dumps(approved_coords, ensure_ascii=False), row["version"] + 1, row["id"]),
             )
+
+            if receipt_id and structured_updates:
+                _apply_corrections_to_receipt(conn, receipt_id, structured_updates)
         return True
     finally:
         conn.close()
+
+
+def _apply_corrections_to_receipt(
+    conn: sqlite3.Connection,
+    receipt_id: str,
+    structured_updates: Dict[str, Dict[str, Any]],
+) -> None:
+    """承認済み補正を単一接続（呼び出し側のトランザクション内）で receipts.normalized_json / corrections 行へ反映する内部ヘルパ。
+
+    ``add_correction`` のロジックを同一接続で実行するもので、approve 時の ①templates 更新と
+    ②structured data 更新を単一トランザクションにするために使う（PR #76 [高-3]）。receipt 行が
+    存在しない場合は ValueError を起こし、呼び出し側のトランザクション全体をロールバックさせる。
+
+    Args:
+        conn: 既に開かれた（トランザクション内の）接続。
+        receipt_id: 対象 receipt ID。
+        structured_updates: {field: {"before": …, "after": …}}。after が欠如したフィールドは
+            ValueError（不整合データの事故反映を防ぐ）。
+    """
+    import uuid
+
+    row = conn.execute(
+        "SELECT normalized_json FROM receipts WHERE id = ?",
+        (receipt_id,),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"Receipt with ID {receipt_id} does not exist.")
+
+    norm_data = json.loads(row["normalized_json"]) if row["normalized_json"] else {}
+    for field, diff in structured_updates.items():
+        if diff is None or "after" not in diff:
+            raise ValueError(f"Invalid structured update for field: {field}")
+        after = diff["after"]
+        current = norm_data.get(field)
+        old_value = None if current is None else str(current)
+        conn.execute(
+            """
+            INSERT INTO corrections (id, receipt_id, field_name, old_value, new_value)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (str(uuid.uuid4()), receipt_id, field, old_value, None if after is None else str(after)),
+        )
+        norm_data[field] = after
+
+    conn.execute(
+        "UPDATE receipts SET normalized_json = ? WHERE id = ?",
+        (json.dumps(norm_data, ensure_ascii=False), receipt_id),
+    )
