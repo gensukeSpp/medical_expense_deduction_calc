@@ -51,6 +51,7 @@ Phase 1（読み込み、抽出、修正、キャッシュ）のみを実装。�
 │   │   ├── receipt_list_service.py       # 月別一覧の文脈構築・補填額保存 [Issue #54]
 │   │   ├── watch_controller.py           # Web UI からの watch 操作 (Issue #56)
 │   │   ├── template_history_reference.py # template_history 参照判定・表示 [Issue #64]
+│   │   ├── correction_proposal_service.py # template_history 補正計算・承認・DB反映 [Issue #75]
 │   │
 │   └── web/                   # Web UI (FastAPI + Jinja2)
 │       ├── server.py          # FastAPI アプリ作成
@@ -300,6 +301,7 @@ refactor #<issue>: <description>
   - 月別一覧・合計計算（行単位の補填控除）: `.hermes/rules/monthly-list-calculation.md`
   - template_history 参照判定・相当数: `.hermes/rules/template-history-reference.md`
   - template_history 参照判定仕様: `specs/template-history-reference-spec.md`
+  - template_history 補正計算・承認・DB反映仕様: `specs/template-history-correction-approval-spec.md`
   - proximity 閾値の目的別定数・epsilon・Web 書き込みスコープ: `specs/proximity-threshold-spec.md`
   - 重要な設計判断: `.hermes/rules/design-decisions.md`
 
