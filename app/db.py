@@ -707,3 +707,84 @@ def update_receipt_ocr_json_by_source(
             return cursor.rowcount > 0
     finally:
         conn.close()
+
+
+def apply_approved_correction(
+    db_path: str | Path,
+    clinic_id: str,
+    approved_coords: Dict[str, Any],
+    changed_fields: list[str] | None = None,
+    history_reason: str = "template_history_approval",
+    receipt_id: str | None = None,
+) -> bool:
+    """承認済み補正座標を clinic の最新テンプレートへ原子的に反映する（Issue #75）。
+
+    単一トランザクションで、①最新テンプレ参照 → ②topmost でなければ中断（無変更）→
+    ③承認前 coords を template_history にスナップショット挿入 → ④templates を
+    approved_coords と version+1 で UPDATE する。承認元の template_history 行は
+    変更・削除しない。ADR 001 に従い coord_basis が topmost と確認できない場合は
+    反映しない（date 基準への変換は行わない）。
+
+    Args:
+        db_path: SQLite パス。
+        clinic_id: 対象クリニック ID。
+        approved_coords: 反映する coords_corrections dict（承認済み履歴座標）。
+        changed_fields: history に記録する変更フィールド名。None なら approved_coords のキー。
+        history_reason: 挿入する history スナップショットの理由（既定 'template_history_approval'）。
+        receipt_id: この承認に関連する receipt ID（任意）。
+
+    Returns:
+        True で反映成功。テンプレ未学習または coord_basis が topmost でない場合は False。
+    """
+    conn = get_db_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                SELECT id, version, coords_corrections, coord_basis
+                FROM templates
+                WHERE clinic_id = ?
+                ORDER BY version DESC
+                LIMIT 1
+                """,
+                (clinic_id,),
+            )
+            row = cursor.fetchone()
+            # coord_basis 不明（None）のレガシー行は防御的に topmost 扱い（schema は
+            # NOT NULL DEFAULT 'topmost' のため通常 None にはならない）。
+            if row is None or (row["coord_basis"] or "topmost") != "topmost":
+                return False
+
+            old_coords = json.loads(row["coords_corrections"]) if row["coords_corrections"] else {}
+            changed = json.dumps(
+                changed_fields if changed_fields is not None else list(approved_coords.keys()),
+                ensure_ascii=False,
+            )
+
+            import uuid
+
+            history_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO template_history
+                    (id, template_id, clinic_id, version, coords_corrections, changed_fields, change_reason, receipt_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    history_id,
+                    row["id"],
+                    clinic_id,
+                    row["version"],
+                    json.dumps(old_coords, ensure_ascii=False) if old_coords else None,
+                    changed,
+                    history_reason,
+                    receipt_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE templates SET coords_corrections = ?, version = ? WHERE id = ?",
+                (json.dumps(approved_coords, ensure_ascii=False), row["version"] + 1, row["id"]),
+            )
+        return True
+    finally:
+        conn.close()

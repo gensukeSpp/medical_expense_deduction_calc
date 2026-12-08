@@ -423,3 +423,71 @@ class TestGetClinicById:
 
     def test_returns_none_for_unknown_id(self, temp_db: Path):
         assert get_clinic_by_id(temp_db, "no-such-id") is None
+
+
+def test_apply_approved_correction_updates_atomically(temp_db: Path) -> None:
+    """承認で templates 更新 + 新 history が原子的に入る。元の template_history 行は保持。"""
+    from app.db import apply_approved_correction
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=2, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_template_history(temp_db, "h1", "t1", "c1", 2, {"name": "OLD"}, '["name"]', "user_correction")
+    # template_history.receipt_id は receipts(id) への FK。承認対象 receipt を先に用意する。
+    insert_receipt(temp_db, "r1", "/images/r1.jpg", None, None)
+
+    applied = apply_approved_correction(
+        temp_db,
+        "c1",
+        {"name": "NEW", "amount": "AMT"},
+        changed_fields=["name", "amount"],
+        receipt_id="r1",
+    )
+    assert applied is True
+
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT version, coords_corrections, coord_basis FROM templates WHERE id='t1'").fetchone()
+        hist = conn.execute(
+            "SELECT template_id, version, coords_corrections, change_reason, receipt_id "
+            "FROM template_history ORDER BY rowid"
+        ).fetchall()
+        src = conn.execute("SELECT id, coords_corrections FROM template_history WHERE id='h1'").fetchone()
+
+    assert t["version"] == 3
+    assert t["coord_basis"] == "topmost"
+    assert json.loads(t["coords_corrections"]) == {"name": "NEW", "amount": "AMT"}
+    assert len(hist) == 2  # 元 h1 + 承認時スナップショット
+    assert hist[1]["template_id"] == "t1"
+    assert json.loads(hist[1]["coords_corrections"]) == {"name": "OLD"}  # 承認前 coords を記録
+    assert hist[1]["change_reason"] == "template_history_approval"
+    assert hist[1]["receipt_id"] == "r1"
+    assert src["id"] == "h1"  # 元行は不変
+    assert src["coords_corrections"] == '{"name": "OLD"}'
+
+
+def test_apply_approved_correction_rejects_non_topmost(temp_db: Path) -> None:
+    """coord_basis が topmost でない（date/不明）場合は反映しない。"""
+    from app.db import apply_approved_correction
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "A"}, coord_basis="date")
+
+    assert apply_approved_correction(temp_db, "c1", {"name": "B"}, changed_fields=["name"]) is False
+
+    with get_db_connection(temp_db) as conn:
+        t = conn.execute("SELECT coords_corrections, version, coord_basis FROM templates WHERE id='t1'").fetchone()
+        n_hist = conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"]
+    assert t["coords_corrections"] == '{"name": "A"}'
+    assert t["version"] == 1
+    assert t["coord_basis"] == "date"
+    assert n_hist == 0  # スナップショットも挿入されない
+
+
+def test_apply_approved_correction_no_template_noop(temp_db: Path) -> None:
+    """テンプレ未学習クリニックは no-op（False）で例外を投げず、行を作らない。"""
+    from app.db import apply_approved_correction
+
+    upsert_clinic(temp_db, "c2", "Y")
+    assert apply_approved_correction(temp_db, "c2", {"name": "B"}, changed_fields=["name"]) is False
+    with get_db_connection(temp_db) as conn:
+        assert conn.execute("SELECT COUNT(*) AS c FROM templates").fetchone()["c"] == 0
+        assert conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"] == 0
