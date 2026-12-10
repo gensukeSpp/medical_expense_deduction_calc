@@ -55,6 +55,7 @@ uv run black path/to/file.py
 ```
 
 Project defaults from `pyproject.toml`: Black is configured with `line-length = 119`.
+There is no separate configured Ruff/flake8 lint step; use Black as the repository formatting check.
 
 ## High-level architecture
 
@@ -202,3 +203,8 @@ uv run pytest -k "test_parse" -v
 - Use the Playwright MCP server for FastAPI/Jinja2 UI changes, especially `/`, `/list`, `/list/table`, `/admin/templates`, and watch-control interactions.
 - Start the app with `uv run main.py --serve --db-path data/db.sqlite3` and validate it at loopback only; the application rejects non-loopback hosts because it has no authentication.
 - Prefer browser checks for htmx behavior, form submissions, table refreshes, sorting, compensation updates, and month/name filtering.
+
+## Configured MCP servers
+
+The repository's `.mcp.json` configures Playwright for browser validation and code-review-graph/better-code-review-graph for repository relationship analysis.
+For FastAPI/Jinja2 UI work, prefer Playwright against `127.0.0.1`; for structural code review or impact analysis, prefer the better-code-review-graph tools with an explicit `repo_root`.

@@ -403,13 +403,18 @@ gives you structural context (callers, dependents, test coverage) that file sear
 
 ### 出力サイズの抑え方（review / query の呼び出し規約）
 
-実測（2026-10-22~~, PR #45 レビュー時~~）: `review(action="context", base="origin/main")` の既定呼び出しは **約 1.4MB** を返し、読み切れない。原因は `graph.edges`（約 112KB）と、変更ファイル全体の推移的な影響ノード。以下を既定にする。
+**影響範囲（blast radius）の把握は `query(action="impact", base="origin/main", max_depth=1, max_payload_bytes=100000)` を第一選択にする**。
+`changed_files` は**省略してよい**: `git diff --name-only <base>` から自動検出されるため、変更ファイル全件の明示は冗長（実測 PR #76、2026-12-08: 約 87KB で `impacted_files` 一覧は欠落せず、edges/nodes のみ切り詰められ `results_truncated` が付く）。base の既定は `HEAD~1` なので、PR レビューでは `base="origin/main"` を必ず明示する。
 
-- **変更ファイルを明示する**: `changed_files` に対象パスを列挙して渡す（自動検出に任せない）。明示指定 + `max_depth=1` + `include_source=false` で約 72KB まで下がった。
+`review(action="context")` は**既定のまま呼ばない**。既定呼び出しは **約 1.4MB** を返し、読み切れない（実測 2026-10-22、PR #45）。また `changed_files` 明示 + `max_depth=1` + `include_source=false` でも、hub ファイル（`app/db.py` 等、全モジュールから import される）を含む PR では **約 830KB** になる（実測 2026-12-08、PR #76）。応答の約 9 割は `context.graph.edges`（1,946 本 = 約 672KB）で、**これを削るパラメータは存在しない**。review guidance がどうしても必要な場合のみ使い、以下を付ける:
+
+- **`include_ownership=false` + `max_tokens=2000`**: それぞれ約 16KB / 約 24KB 減（edges は減らない。微々たる改善）。
 - **深さは 1 から始める**: `max_depth` の既定値 2 は影響ファイルを一気に広げる。必要な場合だけ 2 にする。
 - **ソース断片は必要な関数だけ読む**: `include_source=true` は `max_lines_per_file` を小さく（例 50）し、詳細は `read_file` で該当行を読む。
 - **大きな結果は再取得しない**: 出力は `~/.hermes/.../cache/spillover/*.txt` に保存される。`read_file` の offset/limit でページングするか、`execute_code` で JSON を分解して必要な項目だけ抽出する。同じ呼び出しを繰り返さない。
-- **ツール呼び出しはファイル単位で分ける**: 変更が多い PR は `changed_files` をディレクトリ単位（例: `src/components/organisms/` → `src/lib/`）に分割して呼ぶ。
+- **ツール呼び出しはファイル単位で分ける**: 変更が多い PR は `changed_files` をディレクトリ単位（例: `src/components/organisms/` → `src/lib/`）に分割して呼ぶ。※ hub ファイルが seed に含まれる限り効果は限定的（コードファイルのみでも 823KB とほぼ不変、実測）。
+
+**グラフ操作はスコープ把握の補助であり、変更ファイル全体のレビュー（`git diff` + 各変更ファイルの読解）を置き換えない**。影響範囲・guidance の有無に関わらず、全変更ファイルを読む。
 
 ### repo_root の明示（必須）
 
@@ -428,9 +433,13 @@ Hermes はそのサーバをプロファイルホームを cwd に起動する�
 
 有効な呼び出し例:
 ```
+# 影響範囲（第一選択。changed_files は省略可: git diff から自動検出）
+query(action="impact", repo_root="/home/nabu_dvl/workspace/OCR_app/medical_exp_deduction_calc",
+       base="origin/main", max_depth=1, max_payload_bytes=100000)
+# review guidance がどうしても必要な場合のみ
 review(action="context", repo_root="/home/nabu_dvl/workspace/OCR_app/medical_exp_deduction_calc",
-       changed_files=[<PR の変更ファイル>], max_depth=1, include_source=false)
-query(action="impact", repo_root="/home/nabu_dvl/workspace/OCR_app/medical_exp_deduction_calc", ...)
+       base="origin/main", changed_files=[<PR の変更ファイル>], max_depth=1,
+       include_source=false, include_ownership=false, max_tokens=2000)
 ```
 
 ### グラフの鮮度
@@ -451,7 +460,7 @@ query(action="impact", repo_root="/home/nabu_dvl/workspace/OCR_app/medical_exp_d
 
 ### 役割の使い分け（レビュー時の順序）
 
-1. 変更範囲の把握: `review(action="context")`（`repo_root` 明示 + `changed_files` 明示 + 小さい深さ）
+1. 変更範囲の把握: `query(action="impact")`（`repo_root` 明示 + `base="origin/main"` + `max_depth=1` + `max_payload_bytes=100000`。`changed_files` は省略可）
 2. 逆依存の確定: `search_files` で import を grep（TSX は graph が弱い）
 3. 単一シンボルの定義・参照: Serena（`find_referencing_symbols`）
 4. 結論はソース（`git diff origin/main...HEAD -- <path>` と該当ファイルの読解）で検証する

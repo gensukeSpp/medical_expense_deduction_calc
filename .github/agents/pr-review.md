@@ -17,7 +17,9 @@ name: pr-review
 
 レビュー時のスコープ把握は知識グラフを使い、結論は必ずソースで検証する。
 
-- `review(action="context", base="origin/main")` は比較対象として正しい。ただし**既定のまま呼ばない**: `changed_files` に PR の変更ファイル一覧（`git diff --name-only origin/main...HEAD` 等で取得）を明示し、`max_depth=1`、`include_source=false` を付ける。既定（changed_files 未指定・max_depth 2）は約 1.4MB になり読み切れない。明示 + max_depth=1 + include_source=false で約 72KB に収まる。
+- **影響範囲の把握は `query(action="impact", base="origin/main", max_depth=1, max_payload_bytes=100000)` を使う**。`changed_files` は**省略してよい**（`git diff --name-only <base>` から自動検出される。明示は冗長になる）。実測（PR #76、2026-12-08）: 約 87KB で `impacted_files` 一覧は欠落せず、edges/nodes のみ切り詰められて `results_truncated` が付く。
+- `review(action="context", ...)` は**既定のまま呼ばない**。実測（PR #76）: `changed_files` 明示 + `max_depth=1` + `include_source=false` でも hub ファイル（app/db.py 等、全モジュールから import される）を含む PR では約 830KB になる。応答の約 9 割は `context.graph.edges` で、これを削るパラメータは存在しない。review guidance がどうしても必要な場合のみ使い、`include_ownership=false` + `max_tokens=2000` を付け、大きな結果は spillover ファイルから `summary` と `impacted_files` だけ取り出す（再取得しない）。
+- **グラフ操作はスコープ把握の補助であり、変更ファイル全体のレビュー（`git diff main` + 各変更ファイルの読解）を置き換えない**。影響範囲・guidance の有無に関わらず、全変更ファイルを読み、差分を確認する。
 - **max_depth は 1 から始める**: 既定値 2 は影響ファイルを一気に広げる。2 次依存まで必要な場合のみ 2 にする。
 - **グラフはレビュー毎に最新化する**: レビュー開始時に `graph(action="stats")` の `Last updated` を確認し、PR head / 作業ツリーより古ければ差分更新する。CLI では `graph build --base origin/main --repo-root .`（MCP の `graph(action="update", base="origin/main")` と同義。`update` サブコマンドは存在せず、`build` が差分更新の既定）。git hooks は無いため手動。実 DB は `<repo>/.crg/graph.db`（git 追跡対象外）。
 - グラフはビルド時点のスナップショット: 空の影響範囲は「未抽出」の可能性があり「影響なし」と断定しない。TSX の逆依存は graph を信用せず `search_files` で import を grep する。単一シンボルの定義・呼び出し・型解決は Serena（LSP）で行う。
