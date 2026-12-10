@@ -16,6 +16,8 @@ Refactored structure (SRP):
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -212,6 +214,47 @@ def run_loop(
         time.sleep(poll_interval)
 
 
+def _start_serialized_approval_worker(
+    output_dir: Path,
+    db_path: Path | str | None,
+) -> "queue.Queue[Path]":
+    """Start a single background worker that serializes CLI approval prompts.
+
+    PR #78 レビュー M1: watchdog モードでは複数の ``_delayed`` スレッドが同時に
+    ``on_processed`` を呼び得る。承認（questionary プロンプト）を queue.Queue +
+    専用スレッド 1 本へ直列化し、プロンプトが常に 1 つだけ出るようにする。
+    承認呼出が 1 スレッドに集約されるため、``_DECIDED`` の check-then-add 競合も
+    同一プロセス内では発生しない。
+
+    Args:
+        output_dir: 承認フローへ渡す JSON 出力ディレクトリ。
+        db_path: 承認フローへ渡す SQLite パス。
+
+    Returns:
+        承認対象の画像パスを put する queue。put された画像はワーカーが順番に
+        ``run_cli_approval_for_image`` へ渡す。ワーカーは daemon スレッドで、
+        プロセス終了時に自動終了する。
+    """
+    from app.cli_approval import run_cli_approval_for_image
+
+    approval_queue: "queue.Queue[Path]" = queue.Queue()
+
+    def _worker() -> None:
+        while True:
+            image_path = approval_queue.get()
+            try:
+                run_cli_approval_for_image(image_path, output_dir, db_path)
+            except Exception:
+                # ワーカーを死なせない（死ぬと以降の承認が全く動かなくなる）。
+                # 例外の内容は握り潰さずログへ出す。
+                LOG.exception("[watcher] approval worker failed for %s", image_path)
+            finally:
+                approval_queue.task_done()
+
+    threading.Thread(target=_worker, daemon=True, name="cli-approval-worker").start()
+    return approval_queue
+
+
 def run_watchdog(
     input_dir: Path,
     output_dir: Path,
@@ -230,7 +273,9 @@ def run_watchdog(
 
     Args:
         on_processed: Issue #77 の CLI 承認コールバック。polling フォールバックと
-            ``_delayed`` スレッドの両方へ渡す（未指定なら run_loop と同じ既定を組込む）。
+            ``_delayed`` スレッドの両方へ渡す。未指定時は承認を専用ワーカー 1 本へ
+            直列化した既定コールバックを組込む（PR #78 レビュー M1: 複数の
+            ``_delayed`` スレッドから同時にプロンプトが出ないようにする）。
     """
     try:
         from watchdog.observers import Observer
@@ -257,11 +302,13 @@ def run_watchdog(
 
     ocr = PaddleOCR(use_angle_cls=True, lang="japan", enable_mkldnn=False)
 
-    # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）
+    # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）。
+    # PR #78 レビュー M1: watchdog の _delayed は複数スレッドで on_processed を呼び得るため、
+    # 承認（対話プロンプト）を専用ワーカー 1 本へ直列化する。プロンプトは常に 1 つだけ出る。
     if on_processed is None:
-        from app.cli_approval import run_cli_approval_for_image
+        approval_queue = _start_serialized_approval_worker(output_dir, db_path)
 
-        on_processed = lambda p: run_cli_approval_for_image(p, output_dir, db_path)
+        on_processed = lambda p: approval_queue.put(p)
 
     class Handler(FileSystemEventHandler):
         def on_created(self, event):
@@ -271,7 +318,6 @@ def run_watchdog(
                     if is_image_file(p):
                         LOG.info("Detected new file via watchdog: %s", p)
                         # process in background after ensuring file is stable
-                        import threading
 
                         def _delayed():
                             # wait until stable or timeout

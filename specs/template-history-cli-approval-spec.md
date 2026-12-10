@@ -1,6 +1,6 @@
 ---
 created: 2026-12-10
-updated: 2026-12-10
+updated: 2026-12-10（PR #78 レビュー M2: 例外吸収 "error" ステータス追加）
 ---
 
 # template_history 補正の CLI 承認 UI 仕様（Issue #77）
@@ -41,6 +41,9 @@ CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_pro
              ├─ 非対話ならスキップ（"skipped_non_interactive"）
              ├─ 承認確認（既定「いいえ」）→ 拒否 / キャンセル / 承認
              └─ 承認時のみ approve → "approved" / "approve_failed"
+
+例外（build_proposal / approve / receipt 特定等）は run_cli_approval_for_image の
+入口で吸収し "error" を返す（PR #78 レビュー M2。下記「例外吸収」節）。
 ```
 
 ## ステータス一覧（run_cli_approval の戻り値）
@@ -54,13 +57,14 @@ CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_pro
 | `approved` | service.approve が True（templates + receipts + structured ファイル反映済み） | あり |
 | `approve_failed` | service.approve が False。DB は更新済みだが structured ファイル反映失敗の可能性あり（警告ログで示す） | 可能性あり |
 | `already_decided` | この画像（mtime バージョン）の判断済み（2026-12-10 フィードバック: 再要求しない） | なし |
+| `error` | 承認フロー内で例外（build_proposal / approve / receipt 特定等）。例外は吸収されログ（exception）に出る。呼出側の処理結果には影響しない | なし（approve 途中の例外は部分反映の可能性あり。警告ログで示す） |
 
 ## hook 点
 
 | 経路 | hook | 備考 |
 |------|------|------|
 | 単一画像 | `processor.py::process_single_image` の try/except の後（成功時のみ）に `if db_path:` で `run_cli_approval_for_image` | 失敗時は既に sys.exit(1) |
-| Watcher (CLI) | `watcher.py` の `process_one` / `scan_and_process` / `run_loop` / `run_watchdog` に任意引数 `on_processed`。`run_loop` / `run_watchdog` は未指定時に既定コールバック（`run_cli_approval_for_image` の遅延 import 版）を組込む | success 時のみ呼出。main.py の変更は不要 |
+| Watcher (CLI) | `watcher.py` の `process_one` / `scan_and_process` / `run_loop` / `run_watchdog` に任意引数 `on_processed`。`run_loop` は未指定時に既定コールバック（`run_cli_approval_for_image` の遅延 import 版）を組込む。`run_watchdog` は未指定時に承認を専用ワーカー 1 本（queue.Queue + daemon スレッド）へ直列化する既定コールバックを組込む（PR #78 レビュー M1） | success 時のみ呼出。main.py の変更は不要 |
 | Web | `WatchController` は `scan_and_process` を `on_processed` なしで呼ぶ → callback は None のまま | **絶対にプロンプトしない**（Web 承認は親 #74 の別 sub-issue） |
 | `--input-json` | フックしない | #74 改訂（2026-12-07）により対象外。#64 の display-only 参照判定はそのまま維持 |
 
@@ -98,6 +102,7 @@ INSERT するため、昇格後も receipt 行の `source_path` は preprocessed
 | 対話・Ctrl-C / abort | あり | None を返す | なし | `cancelled` |
 | 対話・「はい」・反映成功 | あり | 呼出 | True | `approved` |
 | 対話・「はい」・ファイル反映失敗 | あり | 呼出 | False | `approve_failed`（警告ログ） |
+| 承認フロー内で例外（build / approve / receipt 特定等） | 場合による | 場合による | 場合による | `error`（exception ログ。伝播しない） |
 
 ## 同じ画像に同じ判断を二度要求しない（2026-12-10 ユーザーフィードバック）
 
@@ -118,9 +123,31 @@ INSERT するため、昇格後も receipt 行の `source_path` は preprocessed
   行わず `already_decided` を返す。
 - 画像の差し替え（mtime 変化）はキーが変わり、新しい判断対象になる。
 - テスト分離用の `reset_approval_decisions()` を公開する。
-- 競合 note: watchdog のバックグラウンドスレッド等と併用した場合、check-then-add の
-  競合で稀に重複プロンプトあり得る（GIL 下で set 操作はアトミック。プロンプト自体も
-  並行発火し得るため既知のトレードオフとして許容）。
+- `error` も `_DECIDED` に記録する（PR #78 レビュー M2）: 例外は判断ではないが、
+  記録しないと polling watcher が毎サイクル同じ例外を再試行しエラーログが増幅する。
+  画像の差し替え（mtime 変化）で新キーになるため恒久スキップにはならない。
+
+## 例外吸収（PR #78 レビュー M2）
+
+- `run_cli_approval_for_image` は本体（receipt 特定 / ファイル読込 / `run_cli_approval` 委譲）を
+  try/except で囲み、例外を `LOG.exception` に出したうえで `"error"` を返す。
+  例外を呼出側へ伝播させない。
+- 単一画像経路（`processor.py`）: フックは処理成功後（try/except の外）に呼ばれるため、
+  フックの例外がそのまま伝播すると traceback + 非 0 exit で異常終了する。これを防ぐため
+  `processor.py` 側でも try/except で吸収する（import 失敗等への二重防御。処理結果は保持）。
+- Watcher 経路: `run_cli_approval_for_image` が吸収するため例外は `scan_and_process` の
+  except へ伝播しない。watchdog の既定 callback（直列化ワーカー）も既に try/except で
+  ワーカーを死なせない構造（M1 対応）。
+- 中核 `run_cli_approval` 自体は例外を握らない（DI 利用者の直接呼出では伝播する）。
+  吸収は入口（`run_cli_approval_for_image`）の責務。
+- テスト: `tests/test_cli_approval.py`（build_proposal / approve が例外を投げるケース、
+  error の記録による再試行防止、中核での伝播）+ `tests/test_processor.py`
+  （フック例外で異常終了しないこと）。
+- 競合 note（PR #78 レビュー M1 対応で解消）: watchdog 経路の承認は `watcher.py` の
+  `_start_serialized_approval_worker`（queue.Queue + 専用スレッド 1 本）へ直列化されるため、
+  複数の `_delayed` スレッドが同時に `on_processed` を呼んでもプロンプトは常に 1 つだけ出る。
+  承認呼出が 1 スレッドに集約されるため、`_DECIDED` の check-then-add 競合も同一プロセス内では
+  発生しない。
 
 ### 上限計算（「画像枚数 (name/amount) × 2」要件との関係）
 
@@ -177,15 +204,16 @@ proposal 一式（`approved_coords` + `corrections`）を原子的に反映す�
 |---|------|------|
 | Q1 | 承認プロンプトの依存 | **案A 採用: `questionary` を追加**（`uv add questionary`。既定「いいえ」対応）。案B（`input()` ゼロ依存）は不採用 |
 | Q2 | 「`db.add_correction` 相当の CLI 経路」の解釈 | **案A 採用: 反映セマンティクス要件**（新規フックなし。反映は #75 の `approve` に委譲）。`--input-json` にはフックしない |
-| Q3 | watchdog モードでの対話 | **案A 採用: そのまま許可**（TTY なら動作。稀な同時プロンプト重なりは許容）。実運用は polling / `--run-once` を推奨 |
+| Q3 | watchdog モードでの対話 | **案A 採用: そのまま許可**（TTY なら動作）。当初は稀な同時プロンプト重なりを許容していたが、PR #78 レビュー M1 を受け既定 callback を専用ワーカー 1 本へ直列化し解消（2026-12-10） |
 
 ## リスク・トレードオフ
 
 - **補正後値の「正しさ」は保証されない**（#75 の決定事項と同じ）: UI 承認が最終判断。
   既定「いいえ」で誤承認を防ぐ。
 - **watchdog スレッドからの対話**: `run_watchdog` の `_delayed` はバックグラウンドスレッドで
-  処理する。TTY では stdin から questionary が読めるため動作するが、複数イベントが同時発火すると
-  プロンプトが重なり得る（稀）。実運用は polling / `--run-once` を推奨。
+  処理する。TTY では stdin から questionary が読めるため動作する。複数イベントの同時発火による
+  プロンプトの重なりは、既定 callback を専用ワーカー 1 本（queue.Queue + daemon スレッド）へ
+  直列化することで解消済み（PR #78 レビュー M1。`on_processed` を明示注入した場合は注入側の責任）。
 - **同一画像の再スキャン**: output 既存スキップ後も on_processed は success 扱いで呼ばれるが、
   判断済みメモリ（`_DECIDED`）により `already_decided` として再表示しない（2026-12-10
   フィードバック対応。上記「同じ画像に同じ判断を二度要求しない」節）。プロセスをまたぐ
@@ -207,14 +235,18 @@ proposal 一式（`approved_coords` + `corrections`）を原子的に反映す�
 
 ## 検証結果
 
-- `uv run pytest tests/test_cli_approval.py -q` → 17 passed（初期 13 + dedup 4）
-- `uv run pytest tests/test_processor.py -q` → 2 passed
-- `uv run pytest tests/test_watcher_integration.py -q` → 10 passed（既存 7 + 追加 3）
+- `uv run pytest tests/test_cli_approval.py -q` → 21 passed（初期 13 + dedup 4 + M2 例外吸収 4）
+- `uv run pytest tests/test_processor.py -q` → 3 passed（既存 2 + M2 フック例外吸収 1）
+- `uv run pytest tests/test_watcher_integration.py -q` → 12 passed（既存 10 + M1 直列化 2）
 - `uv run pytest tests/test_template_history_reference.py -q` → 33 passed（coords 出力廃止でも維持）
-- `uv run pytest -q`（フルスイート）→ **554 passed**（初期実装 550 + dedup 4）
+- `uv run pytest -q`（フルスイート）→ **561 passed**（初期実装 550 + dedup 4 + M1 直列化 2 + M2 例外吸収 5）
 - dedup テスト（tests/test_cli_approval.py 末尾 4 件）: 承認 / 拒否 / キャンセル後の再スキャンが
   `already_decided` になること、`skipped_non_interactive` が判断として記録されないことを固定。
   autouse fixture でテスト間の `_DECIDED` 分離を保証。
+- M1 直列化テスト（tests/test_watcher_integration.py 末尾 2 件）: 承認ワーカー
+  （`_start_serialized_approval_worker`）が同時に 1 件しか実行しないこと、`run_watchdog` の
+  既定 callback が直列化ワーカーを起動し、複数の `_delayed` スレッドから同時に
+  `on_processed` が呼ばれても承認（プロンプト）が重ならないことを固定。
 - 実装時のテスト側調整: 対話分岐を検証するテスト（承認 / 拒否 / キャンセル / approve_failed /
   E2E）は pytest 下で既定 `can_prompt`（`sys.stdin.isatty()`）が False となるため、
   `can_prompt=lambda: True` を注入して対話経路を通している（実装の非対話スキップは

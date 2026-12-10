@@ -728,3 +728,71 @@ def test_get_status_shape(tmp_path):
     }
     assert s["has_db"] is False
     assert s["preprocess_mode"] == "none"
+
+
+# --- PR #78 レビュー M4: Web 経路は CLI 承認を発火させない ---
+
+
+def test_run_scan_does_not_pass_on_processed_to_scan_fn(tmp_path):
+    """PR #78 レビュー M4: Web 経路の _run_scan は scan_fn へ on_processed を渡さない
+    （CLI 承認コールバックは Web からは発火しない）。"""
+    captured: dict = {}
+
+    def spy_scan(*args, **kwargs):
+        captured["kwargs"] = kwargs
+        return 0
+
+    ctl = _make_ctl(tmp_path, scan_fn=spy_scan)
+    ctl._run_scan()
+    assert "on_processed" not in captured["kwargs"]
+
+
+def test_web_scan_does_not_trigger_cli_approval(tmp_path):
+    """PR #78 レビュー M4: Web 経路（WatchController._run_scan → 実際の
+    watcher.scan_and_process）は画像を処理しても CLI 承認
+    （run_cli_approval_for_image）を発火させない。
+
+    scan_fn を差し替えない実結合で、receipt 登録済み（承認が発火しうる条件）でも
+    発火しないことを確認する。
+    """
+    import cv2
+    import numpy as np
+    from unittest.mock import patch
+
+    from app.db import insert_receipt
+
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output_json"
+    input_dir.mkdir()
+    img_path = input_dir / "web.jpg"
+    assert cv2.imwrite(str(img_path), np.zeros((32, 32, 3), dtype=np.uint8))
+
+    class FakeOCR:
+        def predict(self, img):
+            box = [[0, 0], [10, 0], [10, 10], [0, 10]]
+            return [[[box, ["TEST_TEXT", 0.95]]]]
+
+    # scan_fn は指定しない（デフォルト = 実際の watcher.scan_and_process を使う結合テスト）
+    ctl = WatchController(
+        input_dir=str(input_dir),
+        output_dir=str(output_dir),
+        processed_dir=str(tmp_path / "processed"),
+        failed_dir=str(tmp_path / "failed"),
+        db_path=tmp_path / "db.sqlite3",
+        ocr_factory=lambda: FakeOCR(),
+        data_dir=str(tmp_path / "data"),
+    )
+    # 承認が発火しうる条件（receipt 登録済み）を整えても、Web 経路では発火しない
+    mtime = int(img_path.stat().st_mtime)
+    insert_receipt(
+        tmp_path / "db.sqlite3",
+        "R1",
+        str(output_dir / f"web_{mtime}-raw_data.json"),
+        None,
+        {"name": "", "amount": 3800},
+    )
+    with patch("app.cli_approval.run_cli_approval_for_image") as approval:
+        ctl._run_scan()
+    approval.assert_not_called()
+    # 画像処理自体は行われている（structured JSON 生成）
+    assert len(list(output_dir.glob("*-structured_data.json"))) == 1

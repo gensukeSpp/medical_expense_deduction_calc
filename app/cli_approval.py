@@ -13,6 +13,13 @@ Web 経路（WatchController -> watcher.scan_and_process）は on_processed を�
 キャンセル / approve_failed）はプロセス内で {stem}_{mtime}-raw_data.json パス単位に
 記録し、再スキャン（polling watcher のサイクル等）では再表示せず "already_decided" で
 抜ける。画像が差し替えられ（mtime 変化）た場合は新しい判断対象になる。
+
+承認フローの例外（build_proposal / approve / receipt 特定等）は入口
+（run_cli_approval_for_image）で吸収し、"error" を返す（PR #78 レビュー M2）。
+単一画像経路で処理成功後に異常終了しない、Watcher 経路で例外が scan_and_process の
+except へ伝播して毎サイクル再発しないようにする。error も同一 mtime バージョンでは
+_DECIDED に記録し、毎サイクルの再試行・ログ増幅を防ぐ（画像差し替え = mtime 変化で
+新キーになるため恒久スキップではない）。
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ CliApprovalStatus = Literal[
     "approved",
     "approve_failed",
     "already_decided",
+    "error",
 ]
 
 Asker = Callable[[str], Optional[bool]]
@@ -42,14 +50,18 @@ CanPrompt = Callable[[], bool]
 # Issue #77（2026-12-10 ユーザーフィードバック）: プロセス内で既に判断済みの画像。
 # キーは canonical raw パス（{stem}_{mtime}-raw_data.json）。同じ画像に同じ判断を
 # 二度要求しない。画像の差し替え（mtime 変化）は新しいキーとなり再判断対象になる。
-# 注: watchdog のバックグラウンドスレッド等と併用した場合、check-then-add の競合で
-# 稀に重複プロンプトあり得る（GIL 下で set 操作はアトミック。プロンプト自体も
-# 並行発火し得るため既知のトレードオフとして許容する）。
+# 注: watchdog 経路の承認は watcher.py 側で専用ワーカー 1 本へ直列化されるため
+# （PR #78 レビュー M1）、同一プロセス内の check-then-add 競合は発生しない。
 _DECIDED: set[str] = set()
 
 # 「判断済み」となるステータス
 # no_proposal（補正案なし）と skipped_non_interactive（非対話）は判断ではないため記録しない。
 _JUDGMENT_STATUSES = frozenset({"approved", "rejected", "cancelled", "approve_failed"})
+
+# _DECIDED に記録するステータス。判断ステータスに加え "error" も記録する
+# （PR #78 レビュー M2: 例外が毎サイクル再発してログが増幅するのを防ぐ。
+# 画像の差し替え = mtime 変化で新キーになるため、恒久スキップにはならない）。
+_RECORDED_STATUSES = _JUDGMENT_STATUSES | {"error"}
 
 
 def reset_approval_decisions() -> None:
@@ -132,6 +144,10 @@ def run_cli_approval(
     Returns:
         ステータス文字列（approved / rejected / cancelled / no_proposal /
         skipped_non_interactive / approve_failed）。
+
+    Raises:
+        Exception: service.build_proposal / approve 等の例外は握り潰さず伝播する。
+            例外の吸収は入口（run_cli_approval_for_image）の責務（PR #78 レビュー M2）。
     """
     ask = asker or _default_asker
     show = display or _default_display
@@ -210,7 +226,8 @@ def run_cli_approval_for_image(
         asker / display / can_prompt / service: run_cli_approval へそのまま渡す。
 
     Returns:
-        ステータス文字列（run_cli_approval のものに加え "already_decided"）。
+        ステータス文字列（run_cli_approval のものに加え "already_decided" / "error"）。
+        承認フローの例外は吸収され "error" として返る（呼出側の処理結果に影響させない）。
     """
     if db_path is None:
         return "no_proposal"
@@ -224,42 +241,51 @@ def run_cli_approval_for_image(
     structured_path = output_dir / f"{image_path.stem}_{mtime}-structured_data.json"
 
     # Issue #77（2026-12-10 ユーザーフィードバック）: 同じ画像に同じ判断を二度要求しない。
-    # 判断済み（approved / rejected / cancelled / approve_failed）なら表示せず終了する。
+    # 判断済み（approved / rejected / cancelled / approve_failed / error）なら表示せず終了する。
     # 画像の差し替え（mtime 変化）はキーが変わり、新しい判断対象になる。
     if str(raw_path) in _DECIDED:
         LOG.info("[cli_approval] already decided for %s; skip approval prompt", raw_path)
         return "already_decided"
 
-    if not raw_path.is_file() or not structured_path.is_file():
-        return "no_proposal"
-
-    receipt_id = _resolve_receipt_id(db_path, raw_path)
-    if receipt_id is None:
-        LOG.info("[cli_approval] receipt not found for %s; skip approval", raw_path)
-        return "no_proposal"
-
+    # PR #78 レビュー M2: 承認フローの例外を入口で吸収する。単一画像経路では処理成功後に
+    # 異常終了させない、Watcher 経路では例外が scan_and_process の except へ伝播して
+    # 毎サイクル再発するのを防ぐ。例外時は "error" を返し _DECIDED に記録する。
     try:
-        from app.input import read_json
-        from app.structural_parser import ExtractionService
+        if not raw_path.is_file() or not structured_path.is_file():
+            return "no_proposal"
 
-        ocr_entries = ExtractionService.get_ocr_entries(read_json(raw_path))
-        structured = read_json(structured_path)
+        receipt_id = _resolve_receipt_id(db_path, raw_path)
+        if receipt_id is None:
+            LOG.info("[cli_approval] receipt not found for %s; skip approval", raw_path)
+            return "no_proposal"
+
+        try:
+            from app.input import read_json
+            from app.structural_parser import ExtractionService
+
+            ocr_entries = ExtractionService.get_ocr_entries(read_json(raw_path))
+            structured = read_json(structured_path)
+        except Exception:
+            LOG.exception("[cli_approval] failed to load data for %s", image_path)
+            return "no_proposal"
+
+        status = run_cli_approval(
+            ocr_entries,
+            structured,
+            db_path,
+            structured_path,
+            receipt_id,
+            asker=asker,
+            display=display,
+            can_prompt=can_prompt,
+            service=service,
+        )
     except Exception:
-        LOG.exception("[cli_approval] failed to load data for %s", image_path)
-        return "no_proposal"
+        LOG.exception("[cli_approval] approval flow failed for %s", image_path)
+        _DECIDED.add(str(raw_path))
+        return "error"
 
-    status = run_cli_approval(
-        ocr_entries,
-        structured,
-        db_path,
-        structured_path,
-        receipt_id,
-        asker=asker,
-        display=display,
-        can_prompt=can_prompt,
-        service=service,
-    )
-    if status in _JUDGMENT_STATUSES:
-        # 判断を _DECIDED に記録し、再スキャンでの再表示を防ぐ。
+    if status in _RECORDED_STATUSES:
+        # 判断（または error）を _DECIDED に記録し、再スキャンでの再表示・再試行を防ぐ。
         _DECIDED.add(str(raw_path))
     return status

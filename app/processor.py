@@ -81,7 +81,12 @@ def process_single_image(
 
     # Issue #77: template_history 補正の CLI 承認（補正案があれば対話で確認する。
     # 拒否・キャンセル・非対話環境では DB を変更せず、通常の処理を継続する）。
+    # PR #78 レビュー M2: 承認フックの例外で処理成功を台無しにしない（異常終了させない）。
+    # run_cli_approval_for_image 内部でも吸収するが、import 失敗等に備えて二重防御とする。
     if db_path:
-        from app.cli_approval import run_cli_approval_for_image
+        try:
+            from app.cli_approval import run_cli_approval_for_image
 
-        run_cli_approval_for_image(image_path, output_dir, db_path)
+            run_cli_approval_for_image(image_path, output_dir, db_path)
+        except Exception:
+            logging.exception("Approval hook failed for %s (processing result is kept)", image_path)

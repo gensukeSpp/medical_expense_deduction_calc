@@ -351,3 +351,74 @@ def test_non_interactive_skip_is_not_recorded_as_decision(temp_db, tmp_path):
     )
     assert second == "approved"
     asker.assert_called_once()
+
+
+# ── PR #78 レビュー M2: 承認フローの例外吸収 ──────────────
+
+
+class _RaisingBuildService:
+    """build_proposal が例外を投げる service stub（補正計算の異常を模擬）。"""
+
+    def build_proposal(self, *args, **kwargs):
+        raise RuntimeError("build failed")
+
+    def approve(self, *args, **kwargs):  # pragma: no cover - 到達しない
+        raise AssertionError("approve must not be called")
+
+
+class _RaisingApproveService:
+    """approve が例外を投げる service stub（DB 反映の異常を模擬）。build は内包 service に委譲。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def build_proposal(self, *args, **kwargs):
+        return self._inner.build_proposal(*args, **kwargs)
+
+    def approve(self, *args, **kwargs):
+        raise RuntimeError("approve failed")
+
+
+def test_run_cli_approval_propagates_service_exceptions():
+    """中核 run_cli_approval は例外を握らない（吸収は for_image 入口の責務）。"""
+    svc = _make_service()
+    svc.build_proposal.side_effect = RuntimeError("build failed")
+    with pytest.raises(RuntimeError):
+        run_cli_approval([], {"clinic": "X"}, "db.sqlite3", Path("/x/s.json"), "R1", service=svc)
+
+
+def test_for_image_returns_error_when_build_proposal_raises(temp_db, tmp_path):
+    """build_proposal の例外は伝播させず "error" を返す（単一画像の異常終了を防ぐ）。"""
+    image, _service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=True)
+    status = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=_RaisingBuildService(), can_prompt=lambda: True
+    )
+    assert status == "error"
+    asker.assert_not_called()
+
+
+def test_for_image_returns_error_when_approve_raises(temp_db, tmp_path):
+    """approve の例外も伝播させず "error" を返す。"""
+    image, service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=True)
+    status = run_cli_approval_for_image(
+        image,
+        tmp_path,
+        temp_db,
+        asker=asker,
+        service=_RaisingApproveService(service),
+        can_prompt=lambda: True,
+    )
+    assert status == "error"
+    asker.assert_called_once()  # プロンプトまでは出ている（approve 段階で例外）
+
+
+def test_error_is_recorded_and_not_repeated(temp_db, tmp_path):
+    """error も同一 mtime バージョンでは記録され、毎サイクルの再試行・ログ増幅を防ぐ。"""
+    image, _service = _setup_approval_env(temp_db, tmp_path)
+    svc = _RaisingBuildService()
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert first == "error"
+    second = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert second == "already_decided"
