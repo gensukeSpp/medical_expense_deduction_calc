@@ -1,8 +1,9 @@
 # template_history 参照判定（Issue #64）
 
 structured data の `name` / `amount` 抽出値が壊れている可能性を OCR box の y 座標で判定し、
-基準に適合した場合に限り、同じクリニックの `template_history` 最新版
-`coords_corrections` をログへ表示する。
+基準に適合した場合に限り、参照判定結果（clinic / clinic_id / anomalies / version）をログへ表示する。
+※ Issue #77（2026-12-10 ユーザーフィードバック）により `coords_corrections`（生 box 座標）
+のログ表示は廃止した。補正前後の値の表示は #77 の CLI 承認 UI（before -> after）が担う。
 
 ## 判定基準
 

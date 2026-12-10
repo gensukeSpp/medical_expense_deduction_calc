@@ -1,6 +1,6 @@
 ---
 created: 2026-11-27
-updated: 2026-12-07
+updated: 2026-12-10
 ---
 
 # template_history 参照判定 仕様（Issue #64）
@@ -26,7 +26,10 @@ structured data の `name` / `amount` が OCR 上の本来の位置から大き�
    （PR #73 レビュー M5）。
 4. 異常あり、かつクリニック名を完全一致で `clinic_id` に変換できた場合だけ、
    そのクリニックの `template_history` 最新 version を取得する。
-5. 履歴があれば INFO ログへ `coords_corrections` を表示する。
+5. 履歴があれば INFO ログへ参照判定結果（clinic / clinic_id / anomalies / version）を表示する。
+   ※ Issue #77（2026-12-10 ユーザーフィードバック）により `coords_corrections`（生 box 座標）
+   の表示は廃止した。補正前後の値の表示は #77 の CLI 承認 UI が担う
+   （`specs/template-history-cli-approval-spec.md`）。
 
 ## 判定仕様
 
