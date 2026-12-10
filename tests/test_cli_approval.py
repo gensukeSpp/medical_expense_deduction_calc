@@ -15,7 +15,12 @@ import pytest
 
 from app.db_migrations import run_migrations
 
-from app.cli_approval import _resolve_receipt_id, run_cli_approval, run_cli_approval_for_image
+from app.cli_approval import (
+    _resolve_receipt_id,
+    reset_approval_decisions,
+    run_cli_approval,
+    run_cli_approval_for_image,
+)
 
 SCHEMA_PATH = "docs/schema.sql"
 
@@ -234,17 +239,27 @@ def test_default_asker_returns_none_on_abort(monkeypatch):
     assert mod._default_asker("承認しますか？") is None
 
 
-def test_run_cli_approval_for_image_end_to_end(temp_db, tmp_path):
-    from app.db import get_db_connection, insert_receipt, upsert_clinic, upsert_template
+# ── Issue #77（2026-12-10 フィードバック）: 同じ画像に同じ判断を二度要求しない ──
+
+
+@pytest.fixture(autouse=True)
+def _reset_decisions():
+    """テスト間で判断済みセット（process 内 dedup メモリ）を分離する。"""
+    reset_approval_decisions()
+    yield
+    reset_approval_decisions()
+
+
+def _setup_approval_env(temp_db, tmp_path):
+    """承認フローの最小セット: クリニック / テンプレ / 画像 / raw / structured / receipt / サービス。"""
+    from app.db import insert_receipt, upsert_clinic, upsert_template
     from app.services.correction_proposal_service import CorrectionProposalService
 
     upsert_clinic(temp_db, "c1", "X")
     upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
-
     image = tmp_path / "IMG_1.jpg"
     image.write_bytes(b"fake")
     os.utime(image, (123, 123))
-
     raw_path = tmp_path / "IMG_1_123-raw_data.json"
     raw_path.write_text(json.dumps([_entry("山田太郎", 100, 110)], ensure_ascii=False), encoding="utf-8")
     structured_path = tmp_path / "IMG_1_123-structured_data.json"
@@ -252,18 +267,25 @@ def test_run_cli_approval_for_image_end_to_end(temp_db, tmp_path):
         json.dumps({"clinic": "X", "name": "", "amount": 3800}, ensure_ascii=False), encoding="utf-8"
     )
     insert_receipt(temp_db, "R1", str(raw_path), None, {"name": "", "amount": 3800})
-
     service = CorrectionProposalService(
         df_check=lambda *a, **k: _history(),
         db_clinic_lookup=lambda db, name: "c1",
         db_load_basis=lambda db, clinic: "topmost",
     )
+    return image, service
+
+
+def test_run_cli_approval_for_image_end_to_end(temp_db, tmp_path):
+    from app.db import get_db_connection
+
+    image, service = _setup_approval_env(temp_db, tmp_path)
     asker = MagicMock(return_value=True)
     status = run_cli_approval_for_image(
         image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True
     )
 
     assert status == "approved"
+    structured_path = tmp_path / "IMG_1_123-structured_data.json"
     # structured ファイルの diff フィールド（name）が補正後値へ更新される
     assert json.loads(structured_path.read_text(encoding="utf-8"))["name"] == "山田太郎"
     # templates が version+1 かつ履歴 coords で更新される（#75 の共有サービス経由）
@@ -271,3 +293,61 @@ def test_run_cli_approval_for_image_end_to_end(temp_db, tmp_path):
         row = conn.execute("SELECT version, coords_corrections FROM templates WHERE id='t1'").fetchone()
         assert row["version"] == 2
         assert json.loads(row["coords_corrections"])["name"] == _box(100, 110)
+
+
+def test_approved_image_is_not_asked_again(temp_db, tmp_path):
+    """承認済み画像の再スキャンでは再表示しない（already_decided）。"""
+    image, service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=True)
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True)
+    assert first == "approved"
+    asker2 = MagicMock(return_value=True)
+    second = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker2, service=service, can_prompt=lambda: True
+    )
+    assert second == "already_decided"
+    asker2.assert_not_called()
+
+
+def test_rejected_image_is_not_asked_again(temp_db, tmp_path):
+    """拒否後も同じ画像に同じ判断を要求しない。"""
+    image, service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=False)
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True)
+    assert first == "rejected"
+    asker2 = MagicMock(return_value=True)
+    second = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker2, service=service, can_prompt=lambda: True
+    )
+    assert second == "already_decided"
+    asker2.assert_not_called()
+
+
+def test_cancelled_image_is_not_asked_again(temp_db, tmp_path):
+    """キャンセル（Ctrl-C / abort）後も同じ画像に同じ判断を要求しない。"""
+    image, service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=None)
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True)
+    assert first == "cancelled"
+    asker2 = MagicMock(return_value=True)
+    second = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker2, service=service, can_prompt=lambda: True
+    )
+    assert second == "already_decided"
+    asker2.assert_not_called()
+
+
+def test_non_interactive_skip_is_not_recorded_as_decision(temp_db, tmp_path):
+    """skipped_non_interactive は判断ではないため記録しない。後に対話可能になった時点で要求しうる。"""
+    image, service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=True)
+    first = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: False
+    )
+    assert first == "skipped_non_interactive"
+    asker.assert_not_called()
+    second = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True
+    )
+    assert second == "approved"
+    asker.assert_called_once()

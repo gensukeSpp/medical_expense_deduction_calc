@@ -8,6 +8,11 @@ Issue #75 の共有サービス（CorrectionProposalService）を CLI の処理�
 座標基準は ADR 001 に従い topmost/leftmost を正とし、date 基準や date/topmost 変換は扱わない。
 Web 経路（WatchController -> watcher.scan_and_process）は on_processed を渡さないため、
 この承認 UI は発火しない。
+
+同じ画像に同じ判断を二度要求しない（2026-12-10 ユーザーフィードバック）。判断（承認 / 拒否 /
+キャンセル / approve_failed）はプロセス内で {stem}_{mtime}-raw_data.json パス単位に
+記録し、再スキャン（polling watcher のサイクル等）では再表示せず "already_decided" で
+抜ける。画像が差し替えられ（mtime 変化）た場合は新しい判断対象になる。
 """
 
 from __future__ import annotations
@@ -21,12 +26,35 @@ LOG = logging.getLogger("cli_approval")
 
 # 承認フローの実行結果ステータス
 CliApprovalStatus = Literal[
-    "no_proposal", "skipped_non_interactive", "rejected", "cancelled", "approved", "approve_failed"
+    "no_proposal",
+    "skipped_non_interactive",
+    "rejected",
+    "cancelled",
+    "approved",
+    "approve_failed",
+    "already_decided",
 ]
 
 Asker = Callable[[str], Optional[bool]]
 Display = Callable[[str], None]
 CanPrompt = Callable[[], bool]
+
+# Issue #77（2026-12-10 ユーザーフィードバック）: プロセス内で既に判断済みの画像。
+# キーは canonical raw パス（{stem}_{mtime}-raw_data.json）。同じ画像に同じ判断を
+# 二度要求しない。画像の差し替え（mtime 変化）は新しいキーとなり再判断対象になる。
+# 注: watchdog のバックグラウンドスレッド等と併用した場合、check-then-add の競合で
+# 稀に重複プロンプトあり得る（GIL 下で set 操作はアトミック。プロンプト自体も
+# 並行発火し得るため既知のトレードオフとして許容する）。
+_DECIDED: set[str] = set()
+
+# 「判断済み」となるステータス
+# no_proposal（補正案なし）と skipped_non_interactive（非対話）は判断ではないため記録しない。
+_JUDGMENT_STATUSES = frozenset({"approved", "rejected", "cancelled", "approve_failed"})
+
+
+def reset_approval_decisions() -> None:
+    """判断済みセットを空にする。テスト分離用（長時間プロセスでの意図的なリセットにも使用可）。"""
+    _DECIDED.clear()
 
 
 def _default_can_prompt() -> bool:
@@ -171,6 +199,10 @@ def run_cli_approval_for_image(
     ファイル・receipt を確認して run_cli_approval へ委譲する。条件不一致や読込失敗は
     すべて "no_proposal" として安全側に抜ける。
 
+    同じ画像に同じ判断を二度要求しない（2026-12-10 ユーザーフィードバック）。
+    判断済み（approved / rejected / cancelled / approve_failed）の画像は
+    "already_decided" として再表示しない。
+
     Args:
         image_path: 処理済みの入力画像パス。
         output_dir: JSON 出力ディレクトリ。
@@ -178,7 +210,7 @@ def run_cli_approval_for_image(
         asker / display / can_prompt / service: run_cli_approval へそのまま渡す。
 
     Returns:
-        ステータス文字列。
+        ステータス文字列（run_cli_approval のものに加え "already_decided"）。
     """
     if db_path is None:
         return "no_proposal"
@@ -190,6 +222,14 @@ def run_cli_approval_for_image(
         mtime = int(time.time())
     raw_path = output_dir / f"{image_path.stem}_{mtime}-raw_data.json"
     structured_path = output_dir / f"{image_path.stem}_{mtime}-structured_data.json"
+
+    # Issue #77（2026-12-10 ユーザーフィードバック）: 同じ画像に同じ判断を二度要求しない。
+    # 判断済み（approved / rejected / cancelled / approve_failed）なら表示せず終了する。
+    # 画像の差し替え（mtime 変化）はキーが変わり、新しい判断対象になる。
+    if str(raw_path) in _DECIDED:
+        LOG.info("[cli_approval] already decided for %s; skip approval prompt", raw_path)
+        return "already_decided"
+
     if not raw_path.is_file() or not structured_path.is_file():
         return "no_proposal"
 
@@ -208,7 +248,7 @@ def run_cli_approval_for_image(
         LOG.exception("[cli_approval] failed to load data for %s", image_path)
         return "no_proposal"
 
-    return run_cli_approval(
+    status = run_cli_approval(
         ocr_entries,
         structured,
         db_path,
@@ -219,3 +259,7 @@ def run_cli_approval_for_image(
         can_prompt=can_prompt,
         service=service,
     )
+    if status in _JUDGMENT_STATUSES:
+        # 判断を _DECIDED に記録し、再スキャンでの再表示を防ぐ。
+        _DECIDED.add(str(raw_path))
+    return status

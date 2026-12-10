@@ -34,6 +34,7 @@ CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_pro
    └─ success かつ db_path あり
         └─ run_cli_approval_for_image
              ├─ パス導出（{stem}_{mtime}-raw_data.json / -structured_data.json）
+             ├─ 判断済みチェック（raw パスが _DECIDED にあれば "already_decided"）
              ├─ receipt_id 解決（正規名 → preprocessed フォールバック）
              ├─ build_proposal → None なら何も表示せず終了（"no_proposal"）
              ├─ 差分表示（name / amount: before -> after）
@@ -52,6 +53,7 @@ CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_pro
 | `cancelled` | asker が None（Ctrl-C / EOF / abort） | なし |
 | `approved` | service.approve が True（templates + receipts + structured ファイル反映済み） | あり |
 | `approve_failed` | service.approve が False。DB は更新済みだが structured ファイル反映失敗の可能性あり（警告ログで示す） | 可能性あり |
+| `already_decided` | この画像（mtime バージョン）の判断済み（2026-12-10 フィードバック: 再要求しない） | なし |
 
 ## hook 点
 
@@ -97,6 +99,49 @@ INSERT するため、昇格後も receipt 行の `source_path` は preprocessed
 | 対話・「はい」・反映成功 | あり | 呼出 | True | `approved` |
 | 対話・「はい」・ファイル反映失敗 | あり | 呼出 | False | `approve_failed`（警告ログ） |
 
+## 同じ画像に同じ判断を二度要求しない（2026-12-10 ユーザーフィードバック）
+
+### 背景（発生していた現象）
+
+`_sync_process` は output 既存時に skip して `True` を返すため、polling watcher は
+毎サイクル `on_processed` → 承認プロンプトを再発火させていた。ユーザーが Ctrl+C するまで
+同じ画像の y/N 判断を求められ続ける状態になっていた。
+
+### 仕様
+
+- `app/cli_approval.py` のプロセス内メモリ `_DECIDED`（set）に判断を記録する。
+  キーは canonical raw パス（`{stem}_{mtime}-raw_data.json`）= 画像の mtime バージョン。
+- ユーザーの判断を表すステータスのみ記録する: `approved` / `rejected` /
+  `cancelled` / `approve_failed`。`no_proposal`（補正案なし）と `skipped_non_interactive`
+  （非対話）は判断ではないため記録しない（後に対話可能になった時点で要求しうる）。
+- 判断済みの画像が再スキャンされた場合、`run_cli_approval_for_image` は表示・プロンプトを
+  行わず `already_decided` を返す。
+- 画像の差し替え（mtime 変化）はキーが変わり、新しい判断対象になる。
+- テスト分離用の `reset_approval_decisions()` を公開する。
+- 競合 note: watchdog のバックグラウンドスレッド等と併用した場合、check-then-add の
+  競合で稀に重複プロンプトあり得る（GIL 下で set 操作はアトミック。プロンプト自体も
+  並行発火し得るため既知のトレードオフとして許容）。
+
+### 上限計算（「画像枚数 (name/amount) × 2」要件との関係）
+
+ユーザー要件は「最大ループ回数 = 画像枚数 (name/amount) × 2」。本実装は判断を画像単位で
+記録するため実上限は**画像枚数 × 1**（×2 を下回る、より厳密）。
+
+フィールド単位（name / amount 別々）のプロンプトにしなかった理由: #75 の `approve` は
+proposal 一式（`approved_coords` + `corrections`）を原子的に反映する設計のため、部分承認
+（例: name のみ）すると template coords と structured 更新が乖離する。フィールド単位の
+承認には #75 サービスのセマンティクス変更が必要となり #77 のスコープ（サービスに触れない）
+外。一式一括の質問 1 回 + 判断済みスキップで要件（二度要求しない・×2 上限内）を満たす。
+
+### 関連する #64 の出力廃止
+
+あわせて、Issue #64 の `TemplateHistoryReferenceChecker.check()` ログから
+`coords={coords_corrections}`（生 box 座標）の表示を廃止した（2026-12-10 ユーザー
+フィードバック「coords_corrections の出力は必要ない」）。参照判定結果
+（clinic / clinic_id / anomalies / version）の表示は維持する。補正前後の値の表示は
+本 Issue の承認 UI（before -> after）が担う。#64 のテストは coords 内容を実証しておらず
+変更不要（`tests/test_template_history_reference.py` 33 件は維持）。
+
 ## 決めたポイント（plan.md 転記）
 
 | 観点 | 決定 |
@@ -141,10 +186,12 @@ INSERT するため、昇格後も receipt 行の `source_path` は preprocessed
 - **watchdog スレッドからの対話**: `run_watchdog` の `_delayed` はバックグラウンドスレッドで
   処理する。TTY では stdin から questionary が読めるため動作するが、複数イベントが同時発火すると
   プロンプトが重なり得る（稀）。実運用は polling / `--run-once` を推奨。
-- **同一画像の再スキャン**: output 既存スキップ後も on_processed は success 扱いで呼ばれ、
-  既存 structured に対して再提案される。再承認すると template version がもう一段上がるが、
-  coords は同一のため実害なし（receipt 行の重複は #74 で保証済み。template version の増加は
-  履歴として妥当）。
+- **同一画像の再スキャン**: output 既存スキップ後も on_processed は success 扱いで呼ばれるが、
+  判断済みメモリ（`_DECIDED`）により `already_decided` として再表示しない（2026-12-10
+  フィードバック対応。上記「同じ画像に同じ判断を二度要求しない」節）。プロセスをまたぐ
+  別プロセスでの再実行ではメモリがリセットされるため再提案されうるが、
+  これはユーザーが明示的に再実行した場合なので再判断は妥当。承認により template version が上がるのは、
+  実際に対応した補正が反映された場合のみ。
 - **`approve_failed` の部分反映**: approve が False のとき「DB は更新済みだがファイル反映失敗」の
   可能性があるため、CLI は警告ログを出す（握りつぶさない）。
 
@@ -160,10 +207,14 @@ INSERT するため、昇格後も receipt 行の `source_path` は preprocessed
 
 ## 検証結果
 
-- `uv run pytest tests/test_cli_approval.py -q` → 13 passed
+- `uv run pytest tests/test_cli_approval.py -q` → 17 passed（初期 13 + dedup 4）
 - `uv run pytest tests/test_processor.py -q` → 2 passed
 - `uv run pytest tests/test_watcher_integration.py -q` → 10 passed（既存 7 + 追加 3）
-- `uv run pytest -q`（フルスイート）→ **550 passed**（baseline 532 + 追加 18）
+- `uv run pytest tests/test_template_history_reference.py -q` → 33 passed（coords 出力廃止でも維持）
+- `uv run pytest -q`（フルスイート）→ **554 passed**（初期実装 550 + dedup 4）
+- dedup テスト（tests/test_cli_approval.py 末尾 4 件）: 承認 / 拒否 / キャンセル後の再スキャンが
+  `already_decided` になること、`skipped_non_interactive` が判断として記録されないことを固定。
+  autouse fixture でテスト間の `_DECIDED` 分離を保証。
 - 実装時のテスト側調整: 対話分岐を検証するテスト（承認 / 拒否 / キャンセル / approve_failed /
   E2E）は pytest 下で既定 `can_prompt`（`sys.stdin.isatty()`）が False となるため、
   `can_prompt=lambda: True` を注入して対話経路を通している（実装の非対話スキップは
