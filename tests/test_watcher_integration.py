@@ -5,9 +5,9 @@ import threading
 import time
 import json
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from app.watcher import run_loop, run_watchdog, scan_and_process
+from app.watcher import process_one, run_loop, run_watchdog, scan_and_process
 
 
 class FakeOCR:
@@ -263,3 +263,52 @@ def test_unreadable_image_moved_to_failed_and_not_reprocessed(tmp_path):
     assert second == 0
     assert not (input_dir / "broken.jpg").exists()
     assert (failed_dir / "broken.jpg").exists()
+
+
+# ── Issue #77: CLI 承認フック（on_processed） ───────────
+
+
+def test_process_one_invokes_on_processed_on_success(tmp_path):
+    image = tmp_path / "a.jpg"
+    image.write_bytes(b"x")
+    on_processed = MagicMock()
+    with patch("app.watcher.ReceiptProcessor._sync_process", lambda self, p: True):
+        ok = process_one(
+            image,
+            MagicMock(),
+            tmp_path / "output",
+            tmp_path / "processed",
+            tmp_path / "failed",
+            db_path=None,
+            on_processed=on_processed,
+        )
+    assert ok is True
+    on_processed.assert_called_once_with(image)
+
+
+def test_scan_and_process_passes_on_processed_to_process_one(tmp_path):
+    (tmp_path / "a.jpg").write_bytes(b"x")
+    on_processed = MagicMock()
+    with patch("app.watcher.process_one", return_value=True) as proc:
+        n = scan_and_process(
+            tmp_path,
+            MagicMock(),
+            tmp_path / "output",
+            tmp_path / "processed",
+            tmp_path / "failed",
+            on_processed=on_processed,
+        )
+    assert n == 1
+    proc.assert_called_once()
+    assert proc.call_args.kwargs.get("on_processed") is on_processed
+
+
+def test_run_loop_wires_default_approval_callback(tmp_path):
+    args = [tmp_path / name for name in ("input", "output", "processed", "failed")]
+    with (
+        patch("app.watcher.PaddleOCR"),
+        patch("app.watcher.scan_and_process", return_value=0) as scan,
+    ):
+        run_loop(*args, run_once=True, poll_interval=0, db_path=tmp_path / "db.sqlite3")
+    # CLI watcher（run_loop）は既定で承認コールバックを scan へ渡す（Web は渡さない）
+    assert callable(scan.call_args.kwargs.get("on_processed"))

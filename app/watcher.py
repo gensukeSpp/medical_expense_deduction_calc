@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 from paddleocr import PaddleOCR
 
@@ -76,10 +76,15 @@ def process_one(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ) -> bool:
     """Process a single image. Returns True on success, False on failure.
 
     Legacy wrapper that delegates to ReceiptProcessor.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。success 時のみ
+            ``on_processed(image_path)`` を呼ぶ（Web 経路は渡さないため発火しない）。
     """
     file_repo = FileRepository(
         output_dir=output_dir,
@@ -98,7 +103,10 @@ def process_one(
         preprocess_force=preprocess_force,
         target_short_side=target_short_side,
     )
-    return processor._sync_process(image_path)
+    result = processor._sync_process(image_path)
+    if result and on_processed is not None:
+        on_processed(image_path)
+    return result
 
 
 def scan_and_process(
@@ -114,8 +122,14 @@ def scan_and_process(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ) -> int:
-    """Scan input_dir and process found images. Returns number of processed files."""
+    """Scan input_dir and process found images. Returns number of processed files.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。各 success 画像へ
+            ``process_one`` 経由で渡す。Web（WatchController）は渡さないため発火しない。
+    """
     input_dir.mkdir(parents=True, exist_ok=True)
     processed = 0
     candidates = scan_images(input_dir)
@@ -136,6 +150,7 @@ def scan_and_process(
                 preprocess_mode=preprocess_mode,
                 preprocess_force=preprocess_force,
                 target_short_side=target_short_side,
+                on_processed=on_processed,
             )
             if success:
                 processed += 1
@@ -157,8 +172,15 @@ def run_loop(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ):
     LOG.info("Starting watcher: input=%s output=%s processed=%s", input_dir, output_dir, processed_dir)
+
+    # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）
+    if on_processed is None:
+        from app.cli_approval import run_cli_approval_for_image
+
+        on_processed = lambda p: run_cli_approval_for_image(p, output_dir, db_path)
 
     ocr = PaddleOCR(use_angle_cls=True, lang="japan", enable_mkldnn=False)
 
@@ -176,6 +198,7 @@ def run_loop(
                 preprocess_mode=preprocess_mode,
                 preprocess_force=preprocess_force,
                 target_short_side=target_short_side,
+                on_processed=on_processed,
             )
             if n > 0:
                 LOG.info("Processed %d files this cycle", n)
@@ -201,8 +224,14 @@ def run_watchdog(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ):
-    """Run an inotify-style watcher using watchdog. Falls back to polling if watchdog isn't available."""
+    """Run an inotify-style watcher using watchdog. Falls back to polling if watchdog isn't available.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。polling フォールバックと
+            ``_delayed`` スレッドの両方へ渡す（未指定なら run_loop と同じ既定を組込む）。
+    """
     try:
         from watchdog.observers import Observer
         from watchdog.events import FileSystemEventHandler, FileCreatedEvent
@@ -222,10 +251,17 @@ def run_watchdog(
             preprocess_mode=preprocess_mode,
             preprocess_force=preprocess_force,
             target_short_side=target_short_side,
+            on_processed=on_processed,
         )
         return
 
     ocr = PaddleOCR(use_angle_cls=True, lang="japan", enable_mkldnn=False)
+
+    # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）
+    if on_processed is None:
+        from app.cli_approval import run_cli_approval_for_image
+
+        on_processed = lambda p: run_cli_approval_for_image(p, output_dir, db_path)
 
     class Handler(FileSystemEventHandler):
         def on_created(self, event):
@@ -254,6 +290,7 @@ def run_watchdog(
                                 preprocess_mode=preprocess_mode,
                                 preprocess_force=preprocess_force,
                                 target_short_side=target_short_side,
+                                on_processed=on_processed,
                             )
 
                         t = threading.Thread(target=_delayed, daemon=True)
