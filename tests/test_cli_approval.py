@@ -6,6 +6,8 @@ asker / display / service / can_prompt を注入し、対話（questionary）・
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -13,7 +15,7 @@ import pytest
 
 from app.db_migrations import run_migrations
 
-from app.cli_approval import _resolve_receipt_id, run_cli_approval
+from app.cli_approval import _resolve_receipt_id, run_cli_approval, run_cli_approval_for_image
 
 SCHEMA_PATH = "docs/schema.sql"
 
@@ -188,3 +190,84 @@ def test_resolve_receipt_id_falls_back_to_preprocessed_source(temp_db):
     # #72 昇格後: receipt 行の source は preprocessed 名のまま残る（canonical 名は存在しない）
     insert_receipt(temp_db, "R1", "/x/IMG_1_123-raw_data.preprocessed.json", None, {"name": ""})
     assert _resolve_receipt_id(temp_db, Path("/x/IMG_1_123-raw_data.json")) == "R1"
+
+
+# ── 既定実装（questionary / isatty）と E2E ──────────────
+
+
+def test_default_can_prompt_false_when_stdin_not_tty(monkeypatch):
+    class _FakeStdin:
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr("sys.stdin", _FakeStdin())
+    svc = _make_service()
+    asker = MagicMock(return_value=True)
+    # can_prompt 未指定 → 既定の isatty 判定で非対話扱いになる
+    status = run_cli_approval([], {"clinic": "X"}, "db.sqlite3", Path("/x/s.json"), "R1", asker=asker, service=svc)
+    assert status == "skipped_non_interactive"
+    asker.assert_not_called()
+
+
+def test_default_asker_uses_questionary_confirm_with_default_false(monkeypatch):
+    import questionary
+
+    import app.cli_approval as mod
+
+    confirm_mock = MagicMock()
+    confirm_mock.ask.return_value = True
+    monkeypatch.setattr(questionary, "confirm", MagicMock(return_value=confirm_mock))
+    assert mod._default_asker("承認しますか？") is True
+    confirm_mock.ask.assert_called_once()
+    _, kwargs = questionary.confirm.call_args
+    assert kwargs.get("default") is False  # 安全側: 既定は「いいえ」
+
+
+def test_default_asker_returns_none_on_abort(monkeypatch):
+    import questionary
+
+    import app.cli_approval as mod
+
+    confirm_mock = MagicMock()
+    confirm_mock.ask.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(questionary, "confirm", MagicMock(return_value=confirm_mock))
+    assert mod._default_asker("承認しますか？") is None
+
+
+def test_run_cli_approval_for_image_end_to_end(temp_db, tmp_path):
+    from app.db import get_db_connection, insert_receipt, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import CorrectionProposalService
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+
+    image = tmp_path / "IMG_1.jpg"
+    image.write_bytes(b"fake")
+    os.utime(image, (123, 123))
+
+    raw_path = tmp_path / "IMG_1_123-raw_data.json"
+    raw_path.write_text(json.dumps([_entry("山田太郎", 100, 110)], ensure_ascii=False), encoding="utf-8")
+    structured_path = tmp_path / "IMG_1_123-structured_data.json"
+    structured_path.write_text(
+        json.dumps({"clinic": "X", "name": "", "amount": 3800}, ensure_ascii=False), encoding="utf-8"
+    )
+    insert_receipt(temp_db, "R1", str(raw_path), None, {"name": "", "amount": 3800})
+
+    service = CorrectionProposalService(
+        df_check=lambda *a, **k: _history(),
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    asker = MagicMock(return_value=True)
+    status = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True
+    )
+
+    assert status == "approved"
+    # structured ファイルの diff フィールド（name）が補正後値へ更新される
+    assert json.loads(structured_path.read_text(encoding="utf-8"))["name"] == "山田太郎"
+    # templates が version+1 かつ履歴 coords で更新される（#75 の共有サービス経由）
+    with get_db_connection(temp_db) as conn:
+        row = conn.execute("SELECT version, coords_corrections FROM templates WHERE id='t1'").fetchone()
+        assert row["version"] == 2
+        assert json.loads(row["coords_corrections"])["name"] == _box(100, 110)

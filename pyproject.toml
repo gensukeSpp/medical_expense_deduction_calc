@@ -16,6 +16,7 @@ dependencies = [
     "httpx2>=2.4.0",
     "black>=26.5.1",
     "pytest-asyncio>=1.4.0",
+    "questionary>=2.1.1",
 ]
 [tool.black]
 line-length = 119

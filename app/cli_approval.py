@@ -153,3 +153,69 @@ def run_cli_approval(
     # approve=False は「DB は更新済みだが structured ファイル反映失敗」の可能性を含む。
     LOG.warning("[cli_approval] approve returned False (possible partial: DB updated, file failed)")
     return "approve_failed"
+
+
+def run_cli_approval_for_image(
+    image_path: Path,
+    output_dir: Path,
+    db_path: Any,
+    *,
+    asker: Optional[Asker] = None,
+    display: Optional[Display] = None,
+    can_prompt: Optional[CanPrompt] = None,
+    service: Any = None,
+) -> CliApprovalStatus:
+    """画像処理完了後の CLI 承認フロー（処理経路側の入口）。
+
+    処理経路と同じ決定的規則（{stem}_{mtime}）で raw / structured パスを導出し、
+    ファイル・receipt を確認して run_cli_approval へ委譲する。条件不一致や読込失敗は
+    すべて "no_proposal" として安全側に抜ける。
+
+    Args:
+        image_path: 処理済みの入力画像パス。
+        output_dir: JSON 出力ディレクトリ。
+        db_path: SQLite パス。None なら何もしない。
+        asker / display / can_prompt / service: run_cli_approval へそのまま渡す。
+
+    Returns:
+        ステータス文字列。
+    """
+    if db_path is None:
+        return "no_proposal"
+    try:
+        mtime = int(image_path.stat().st_mtime)
+    except Exception:
+        import time
+
+        mtime = int(time.time())
+    raw_path = output_dir / f"{image_path.stem}_{mtime}-raw_data.json"
+    structured_path = output_dir / f"{image_path.stem}_{mtime}-structured_data.json"
+    if not raw_path.is_file() or not structured_path.is_file():
+        return "no_proposal"
+
+    receipt_id = _resolve_receipt_id(db_path, raw_path)
+    if receipt_id is None:
+        LOG.info("[cli_approval] receipt not found for %s; skip approval", raw_path)
+        return "no_proposal"
+
+    try:
+        from app.input import read_json
+        from app.structural_parser import ExtractionService
+
+        ocr_entries = ExtractionService.get_ocr_entries(read_json(raw_path))
+        structured = read_json(structured_path)
+    except Exception:
+        LOG.exception("[cli_approval] failed to load data for %s", image_path)
+        return "no_proposal"
+
+    return run_cli_approval(
+        ocr_entries,
+        structured,
+        db_path,
+        structured_path,
+        receipt_id,
+        asker=asker,
+        display=display,
+        can_prompt=can_prompt,
+        service=service,
+    )
