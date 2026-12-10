@@ -16,6 +16,7 @@ Phase 1（読み込み、抽出、修正、キャッシュ）のみを実装。�
 ├── app/                       # 本体コード
 │   ├── args.py                # CLI 引数定義・ディレクトリ初期化
 │   ├── calc.py                # 一覧表示の純粋計算 (contribution/total/filter/sort) [Issue #54]
+│   ├── cli_approval.py           # CLI 承認 UI (template_history 補正の対話承認) [Issue #77]
 │   ├── db.py                  # SQLite ヘルパー (全テーブル CRUD)
 │   ├── db_migrations.py       # スキーママイグレーション
 │   ├── schema.sql             # 最終的な SQL スキーマ (source of truth)
@@ -302,6 +303,7 @@ refactor #<issue>: <description>
   - template_history 参照判定・相当数: `.hermes/rules/template-history-reference.md`
   - template_history 参照判定仕様: `specs/template-history-reference-spec.md`
   - template_history 補正計算・承認・DB反映仕様: `specs/template-history-correction-approval-spec.md`
+  - template_history 補正の CLI 承認: `specs/template-history-cli-approval-spec.md`
   - proximity 閾値の目的別定数・epsilon・Web 書き込みスコープ: `specs/proximity-threshold-spec.md`
   - 重要な設計判断: `.hermes/rules/design-decisions.md`
 

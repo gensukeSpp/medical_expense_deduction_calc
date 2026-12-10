@@ -1,0 +1,171 @@
+---
+created: 2026-12-10
+updated: 2026-12-10
+---
+
+# template_history 補正の CLI 承認 UI 仕様（Issue #77）
+
+## 背景
+
+Issue #75 で `CorrectionProposalService`（補正計算・承認判定・DB 反映の共有サービス）を
+実装済み。Issue #64 は `template_history` 参照判定を「表示のみ」で行っている。本 Issue は
+その判定結果に**承認ステップ**を足し、CLI の処理経路（単一画像 / Watcher）から対話 UI で
+補正候補（差分のある `name` / `amount` のみ）を表示・明示承認できるようにする。
+
+- 拒否 / キャンセル / 非対話環境では自動承認・DB 更新をせず、通常の処理を継続する。
+- CLI 側は DB を直接更新せず、判定・反映は全て #75 の共有サービスへ委譲する（SRP）。
+- 座標基準は ADR 001 に従い topmost/leftmost を正とし、date 基準や date/topmost 変換は扱わない
+  （`coord_basis != "topmost"` は #75 の build / db 両層で拒否済み）。
+
+## 全体像
+
+```
+CLI 単一画像 (processor.py) ─┐
+                             ├─> app/cli_approval.py ─> CorrectionProposalService (#75)
+CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_proposal → display → ask → approve
+                                                          │
+                                                          └─> db.apply_approved_correction_with_receipt
+```
+
+## 処理フロー（承認 1 回分）
+
+```
+画像 → 既存パイプライン（OCR → 正規化 → structured → 昇格 → #64 表示のみ判定）
+   └─ success かつ db_path あり
+        └─ run_cli_approval_for_image
+             ├─ パス導出（{stem}_{mtime}-raw_data.json / -structured_data.json）
+             ├─ receipt_id 解決（正規名 → preprocessed フォールバック）
+             ├─ build_proposal → None なら何も表示せず終了（"no_proposal"）
+             ├─ 差分表示（name / amount: before -> after）
+             ├─ 非対話ならスキップ（"skipped_non_interactive"）
+             ├─ 承認確認（既定「いいえ」）→ 拒否 / キャンセル / 承認
+             └─ 承認時のみ approve → "approved" / "approve_failed"
+```
+
+## ステータス一覧（run_cli_approval の戻り値）
+
+| status | 意味 | DB 変更 |
+|--------|------|---------|
+| `no_proposal` | db_path なし / structured・receipt_id なし / build_proposal が None / corrections 空 | なし |
+| `skipped_non_interactive` | stdin が TTY でない（表示・プロンプトも出さない） | なし |
+| `rejected` | ユーザーが「いいえ」 | なし |
+| `cancelled` | asker が None（Ctrl-C / EOF / abort） | なし |
+| `approved` | service.approve が True（templates + receipts + structured ファイル反映済み） | あり |
+| `approve_failed` | service.approve が False。DB は更新済みだが structured ファイル反映失敗の可能性あり（警告ログで示す） | 可能性あり |
+
+## hook 点
+
+| 経路 | hook | 備考 |
+|------|------|------|
+| 単一画像 | `processor.py::process_single_image` の try/except の後（成功時のみ）に `if db_path:` で `run_cli_approval_for_image` | 失敗時は既に sys.exit(1) |
+| Watcher (CLI) | `watcher.py` の `process_one` / `scan_and_process` / `run_loop` / `run_watchdog` に任意引数 `on_processed`。`run_loop` / `run_watchdog` は未指定時に既定コールバック（`run_cli_approval_for_image` の遅延 import 版）を組込む | success 時のみ呼出。main.py の変更は不要 |
+| Web | `WatchController` は `scan_and_process` を `on_processed` なしで呼ぶ → callback は None のまま | **絶対にプロンプトしない**（Web 承認は親 #74 の別 sub-issue） |
+| `--input-json` | フックしない | #74 改訂（2026-12-07）により対象外。#64 の display-only 参照判定はそのまま維持 |
+
+## DI インターフェース（app/cli_approval.py）
+
+`run_cli_approval(ocr_entries, structured, db_path, structured_data_path, receipt_id, *, asker, display, can_prompt, service)`
+
+- `asker: Callable[[str], Optional[bool]]` … 「承認するか」を bool|None で返す。既定は
+  `questionary.confirm(question, default=False)`（**安全側で「いいえ」が既定**。KeyboardInterrupt /
+  EOFError は None 扱い = cancelled）。
+- `display: Callable[[str], None]` … 差分表示。既定は print。
+- `can_prompt: Callable[[], bool]` … 対話可否判定。既定は `sys.stdin.isatty()`。
+- `service` … `CorrectionProposalService` 相当（build_proposal / approve）。既定は新規生成。
+
+`run_cli_approval_for_image(image_path, output_dir, db_path, *, asker, display, can_prompt, service)`
+は CLI 層の入口。処理経路と同じ決定的規則（`{stem}_{mtime}`）で raw / structured パスを導出し、
+ファイル存在確認 → `_resolve_receipt_id` → raw / structured 読み込み
+（`ExtractionService.get_ocr_entries` で entries 化）→ `run_cli_approval` へ委譲する。
+条件不一致や読込失敗はすべて `"no_proposal"` として安全側に抜ける。
+
+### receipt 特定（#72 昇格の source ズレ対応）
+
+前処理あり経路では `process_input_json` が `-raw_data.preprocessed.json` を source として
+INSERT するため、昇格後も receipt 行の `source_path` は preprocessed 名のまま残る。
+`_resolve_receipt_id` は canonical 名 → preprocessed 名の順に `get_receipt_by_source_path`
+で検索する（read-only。INSERT しない）。
+
+## フロー表（非対話・キャンセル・拒否・承認）
+
+| 状況 | display | asker | approve | 戻り値 |
+|------|---------|-------|---------|--------|
+| 補正案なし（build None / 差分なし / receipt 特定不可） | なし | なし | なし | `no_proposal` |
+| 非対話（stdin 非 TTY） | なし | なし | なし | `skipped_non_interactive` |
+| 対話・「いいえ」 | あり | 呼出 | なし | `rejected` |
+| 対話・Ctrl-C / abort | あり | None を返す | なし | `cancelled` |
+| 対話・「はい」・反映成功 | あり | 呼出 | True | `approved` |
+| 対話・「はい」・ファイル反映失敗 | あり | 呼出 | False | `approve_failed`（警告ログ） |
+
+## 決めたポイント（plan.md 転記）
+
+| 観点 | 決定 |
+|------|------|
+| 承認 UI の実体 | `app/cli_approval.py` に集約。CLI 層（processor / watcher）は「呼ぶだけ」。サービスのビジネスロジックには触れない（SRP） |
+| 判定・反映 | `CorrectionProposalService.build_proposal` / `approve` のみ。**CLI 側で DB を直接更新しない**（#77 スコープ・#75 委譲） |
+| receipt の特定 | `get_receipt_by_source_path(canonical)` → 無ければ preprocessed 名で再試行（#72 昇格の source ズレ対応） |
+| structured の入力 | ファイル（`*-structured_data.json`）から読み直す（Watcher 等はメモリ上の structured が手元に無いため）。raw と同じ決定的命名で導出 |
+| 差分表示 | `corrections` の name / amount のみ、`before -> after` を表示。other フィールドは出さない（#75 の計算結果をそのまま表示） |
+| 非対話 | `sys.stdin.isatty()` が False → 表示・プロンプト・DB 変更すべてスキップ。ログ（info）に「補正案あり・非対話のためスキップ」を残す |
+| 承認の既定値 | **「いいえ」が既定**（`questionary.confirm(default=False)`）。明示的な y 入力のみ approve |
+| キャンセル | Ctrl-C / abort（asker が None を返す）→ `"cancelled"`、DB 不変 |
+| 対話の安全 | questionary を使う場合も KeyboardInterrupt / EOFError を catch して None 扱い |
+| 依存 | `questionary` を追加（親 #74 の「候補例」に準拠。DI 化で差替容易） |
+| low_confidence | 承認フローは特段ゲートしない（#64 display-only と同じ条件で動作。structured はテキスト由来で座標基準非依存） |
+| Web 干渉 | on_processed 注入方式により Web（WatchController → scan_and_process）は絶対にプロンプトしない |
+
+## 関連 Issue との整合（#64 / #74 / #75 / #77）
+
+- **`db.add_correction` 相当の解釈（Q2 決定: 案A）**: 反映セマンティクス要件
+  （`receipts.normalized_json` + `corrections` 行で structured を更新する）と解釈。
+  これは #75 の `approve` が既に実装しており、CLI は新規フックを増やさず approve へ委譲する。
+  `--input-json` にはフックしない（#74 改訂の趣旨）。
+- **#64 との重複**: #64 の `finalize_after_structured` / `check` は変更しない。既存のログ表示は
+  維持し、承認 UI は別モジュールで後段に追加。
+- **approve の前提条件**: `approve` は `receipt_id` / `structured_data_path` が proposal に無いと
+  no-op（False）。CLI runner は build_proposal 結果に両方を設定してから approve を呼ぶ。
+  受信レシートが特定できない場合は prompt 前に `"no_proposal"`（無駄な確認を出さない）。
+
+## 相談事項の決定（2026-12-10: 全 Q 決定済み）
+
+| Q | 内容 | 決定 |
+|---|------|------|
+| Q1 | 承認プロンプトの依存 | **案A 採用: `questionary` を追加**（`uv add questionary`。既定「いいえ」対応）。案B（`input()` ゼロ依存）は不採用 |
+| Q2 | 「`db.add_correction` 相当の CLI 経路」の解釈 | **案A 採用: 反映セマンティクス要件**（新規フックなし。反映は #75 の `approve` に委譲）。`--input-json` にはフックしない |
+| Q3 | watchdog モードでの対話 | **案A 採用: そのまま許可**（TTY なら動作。稀な同時プロンプト重なりは許容）。実運用は polling / `--run-once` を推奨 |
+
+## リスク・トレードオフ
+
+- **補正後値の「正しさ」は保証されない**（#75 の決定事項と同じ）: UI 承認が最終判断。
+  既定「いいえ」で誤承認を防ぐ。
+- **watchdog スレッドからの対話**: `run_watchdog` の `_delayed` はバックグラウンドスレッドで
+  処理する。TTY では stdin から questionary が読めるため動作するが、複数イベントが同時発火すると
+  プロンプトが重なり得る（稀）。実運用は polling / `--run-once` を推奨。
+- **同一画像の再スキャン**: output 既存スキップ後も on_processed は success 扱いで呼ばれ、
+  既存 structured に対して再提案される。再承認すると template version がもう一段上がるが、
+  coords は同一のため実害なし（receipt 行の重複は #74 で保証済み。template version の増加は
+  履歴として妥当）。
+- **`approve_failed` の部分反映**: approve が False のとき「DB は更新済みだがファイル反映失敗」の
+  可能性があるため、CLI は警告ログを出す（握りつぶさない）。
+
+## 受け入れ条件との対応
+
+| #77 受け入れ条件 | 実装 / テスト |
+|------------------|--------------|
+| CLI で差分のあるフィールドと補正前後の値が確認でき、明示的な承認・拒否を選べる | `run_cli_approval` の差分表示 + asker（True/False）→ `test_run_displays_diff_and_approves` / `test_run_rejects_without_approving` |
+| 候補なし / 差分なしでは確認を求めない | `build_proposal` None → `"no_proposal"`・asker 未呼出（`test_run_skips_when_build_returns_none` / `test_run_returns_no_proposal_without_db`） |
+| 拒否 / キャンセル / 非対話では変更が発生しない | `"rejected"` / `"cancelled"` / `"skipped_non_interactive"` で approve 未呼出 + E2E で DB 反映は承認時のみ |
+| 承認時は #75 の共有サービスを通じて反映され、二重登録や CLI / Web の判定差を生じない | 反映は `service.approve` 経由のみ（CLI 側 DB 直接書込なし）。同一 `CorrectionProposalService` を使用 |
+| 単一画像処理、Watcher、非対話環境、承認・拒否の各経路をテストで検証する | 単一画像: `tests/test_processor.py` / Watcher: `tests/test_watcher_integration.py`（on_processed）/ 非対話・承認・拒否: `tests/test_cli_approval.py` |
+
+## 検証結果
+
+- `uv run pytest tests/test_cli_approval.py -q` → 13 passed
+- `uv run pytest tests/test_processor.py -q` → 2 passed
+- `uv run pytest tests/test_watcher_integration.py -q` → 10 passed（既存 7 + 追加 3）
+- `uv run pytest -q`（フルスイート）→ **550 passed**（baseline 532 + 追加 18）
+- 実装時のテスト側調整: 対話分岐を検証するテスト（承認 / 拒否 / キャンセル / approve_failed /
+  E2E）は pytest 下で既定 `can_prompt`（`sys.stdin.isatty()`）が False となるため、
+  `can_prompt=lambda: True` を注入して対話経路を通している（実装の非対話スキップは
+  `test_run_skips_when_non_interactive` / `test_default_can_prompt_false_when_stdin_not_tty`
+  で別途固定）。
