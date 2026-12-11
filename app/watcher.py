@@ -16,9 +16,11 @@ Refactored structure (SRP):
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 from paddleocr import PaddleOCR
 
@@ -76,10 +78,15 @@ def process_one(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ) -> bool:
     """Process a single image. Returns True on success, False on failure.
 
     Legacy wrapper that delegates to ReceiptProcessor.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。success 時のみ
+            ``on_processed(image_path)`` を呼ぶ（Web 経路は渡さないため発火しない）。
     """
     file_repo = FileRepository(
         output_dir=output_dir,
@@ -98,7 +105,10 @@ def process_one(
         preprocess_force=preprocess_force,
         target_short_side=target_short_side,
     )
-    return processor._sync_process(image_path)
+    result = processor._sync_process(image_path)
+    if result and on_processed is not None:
+        on_processed(image_path)
+    return result
 
 
 def scan_and_process(
@@ -114,8 +124,14 @@ def scan_and_process(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ) -> int:
-    """Scan input_dir and process found images. Returns number of processed files."""
+    """Scan input_dir and process found images. Returns number of processed files.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。各 success 画像へ
+            ``process_one`` 経由で渡す。Web（WatchController）は渡さないため発火しない。
+    """
     input_dir.mkdir(parents=True, exist_ok=True)
     processed = 0
     candidates = scan_images(input_dir)
@@ -136,6 +152,7 @@ def scan_and_process(
                 preprocess_mode=preprocess_mode,
                 preprocess_force=preprocess_force,
                 target_short_side=target_short_side,
+                on_processed=on_processed,
             )
             if success:
                 processed += 1
@@ -157,8 +174,28 @@ def run_loop(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ):
+    """Run a polling watcher loop.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。未指定時は既定コールバック
+            （``run_cli_approval_for_image`` の遅延 import 版）を組込む
+            （Web 経路は渡さないため発火しない）。
+
+    Note (PR #78 レビュー L3): 承認プロンプト（questionary）は ``scan_and_process``
+    内で同期実行されるため、承認待ちの間は polling ループがブロックされ、
+    新規画像の処理が止まる。これは設計上の許容とする（CLI 対話運用では承認を
+    最優先し、新規画像は次サイクルで処理される。承認の直列化は M1 の専用ワーカー
+    が担い、polling ループ自体の非同期化は行わない）。
+    """
     LOG.info("Starting watcher: input=%s output=%s processed=%s", input_dir, output_dir, processed_dir)
+
+    # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）
+    if on_processed is None:
+        from app.cli_approval import run_cli_approval_for_image
+
+        on_processed = lambda p: run_cli_approval_for_image(p, output_dir, db_path)
 
     ocr = PaddleOCR(use_angle_cls=True, lang="japan", enable_mkldnn=False)
 
@@ -176,6 +213,7 @@ def run_loop(
                 preprocess_mode=preprocess_mode,
                 preprocess_force=preprocess_force,
                 target_short_side=target_short_side,
+                on_processed=on_processed,
             )
             if n > 0:
                 LOG.info("Processed %d files this cycle", n)
@@ -187,6 +225,47 @@ def run_loop(
         if run_once:
             break
         time.sleep(poll_interval)
+
+
+def _start_serialized_approval_worker(
+    output_dir: Path,
+    db_path: Path | str | None,
+) -> "queue.Queue[Path]":
+    """Start a single background worker that serializes CLI approval prompts.
+
+    PR #78 レビュー M1: watchdog モードでは複数の ``_delayed`` スレッドが同時に
+    ``on_processed`` を呼び得る。承認（questionary プロンプト）を queue.Queue +
+    専用スレッド 1 本へ直列化し、プロンプトが常に 1 つだけ出るようにする。
+    承認呼出が 1 スレッドに集約されるため、``_DECIDED`` の check-then-add 競合も
+    同一プロセス内では発生しない。
+
+    Args:
+        output_dir: 承認フローへ渡す JSON 出力ディレクトリ。
+        db_path: 承認フローへ渡す SQLite パス。
+
+    Returns:
+        承認対象の画像パスを put する queue。put された画像はワーカーが順番に
+        ``run_cli_approval_for_image`` へ渡す。ワーカーは daemon スレッドで、
+        プロセス終了時に自動終了する。
+    """
+    from app.cli_approval import run_cli_approval_for_image
+
+    approval_queue: "queue.Queue[Path]" = queue.Queue()
+
+    def _worker() -> None:
+        while True:
+            image_path = approval_queue.get()
+            try:
+                run_cli_approval_for_image(image_path, output_dir, db_path)
+            except Exception:
+                # ワーカーを死なせない（死ぬと以降の承認が全く動かなくなる）。
+                # 例外の内容は握り潰さずログへ出す。
+                LOG.exception("[watcher] approval worker failed for %s", image_path)
+            finally:
+                approval_queue.task_done()
+
+    threading.Thread(target=_worker, daemon=True, name="cli-approval-worker").start()
+    return approval_queue
 
 
 def run_watchdog(
@@ -201,8 +280,16 @@ def run_watchdog(
     preprocess_mode: str = "none",
     target_short_side: int = 960,
     preprocess_force: bool = False,
+    on_processed: "Callable[[Path], Any] | None" = None,
 ):
-    """Run an inotify-style watcher using watchdog. Falls back to polling if watchdog isn't available."""
+    """Run an inotify-style watcher using watchdog. Falls back to polling if watchdog isn't available.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。polling フォールバックと
+            ``_delayed`` スレッドの両方へ渡す。未指定時は承認を専用ワーカー 1 本へ
+            直列化した既定コールバックを組込む（PR #78 レビュー M1: 複数の
+            ``_delayed`` スレッドから同時にプロンプトが出ないようにする）。
+    """
     try:
         from watchdog.observers import Observer
         from watchdog.events import FileSystemEventHandler, FileCreatedEvent
@@ -222,10 +309,19 @@ def run_watchdog(
             preprocess_mode=preprocess_mode,
             preprocess_force=preprocess_force,
             target_short_side=target_short_side,
+            on_processed=on_processed,
         )
         return
 
     ocr = PaddleOCR(use_angle_cls=True, lang="japan", enable_mkldnn=False)
+
+    # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）。
+    # PR #78 レビュー M1: watchdog の _delayed は複数スレッドで on_processed を呼び得るため、
+    # 承認（対話プロンプト）を専用ワーカー 1 本へ直列化する。プロンプトは常に 1 つだけ出る。
+    if on_processed is None:
+        approval_queue = _start_serialized_approval_worker(output_dir, db_path)
+
+        on_processed = lambda p: approval_queue.put(p)
 
     class Handler(FileSystemEventHandler):
         def on_created(self, event):
@@ -235,7 +331,6 @@ def run_watchdog(
                     if is_image_file(p):
                         LOG.info("Detected new file via watchdog: %s", p)
                         # process in background after ensuring file is stable
-                        import threading
 
                         def _delayed():
                             # wait until stable or timeout
@@ -254,6 +349,7 @@ def run_watchdog(
                                 preprocess_mode=preprocess_mode,
                                 preprocess_force=preprocess_force,
                                 target_short_side=target_short_side,
+                                on_processed=on_processed,
                             )
 
                         t = threading.Thread(target=_delayed, daemon=True)

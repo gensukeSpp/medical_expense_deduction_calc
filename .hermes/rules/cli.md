@@ -56,6 +56,25 @@ uv run python main.py --serve --port 8000 --db-path data/db.sqlite3
 - 引数定義: `app/args.py::setup_args()`
 - ディレクトリ初期化: `app/args.py::setup_directories()`
 
+## template_history 補正の CLI 承認 (Issue #77)
+
+`--db-path` 指定で単一画像処理 / フォルダ監視（polling / watchdog / `--run-once`）の処理が
+成功したとき、Issue #64 の参照判定に適合し補正差分がある場合のみ、`name` / `amount` の補正案
+（補正前 -> 補正後）を表示して承認確認を行います（質問の既定は「いいえ」= 安全側）。
+「はい」を選んだ場合のみ、Issue #75 の共有サービス経由で `templates.coords_corrections` と
+受信レシートの structured data を更新します（CLI 側で DB を直接更新しません）。
+
+- 拒否 / キャンセル / 非対話環境（stdin が TTY でない）では DB を変更せず処理を継続します。
+- 同じ画像に同じ判断を二度要求しません（2026-12-10 ユーザーフィードバック）。判断
+  （承認 / 拒否 / キャンセル / approve_failed）はプロセス内で画像（mtime バージョン）単位に
+  記録し、再スキャン（polling watcher のサイクル等）では `already_decided` として再表示しません。
+  画像の差し替え（mtime 変化）は新しい判断対象になります。
+- 対象外: `--input-json` 経路（表示のみ #64 のまま）、Web UI（`--serve`）経由の Watcher
+  （Web 承認カードは親 Issue #74 の別 sub-issue）。
+- 依存: `questionary`（承認プロンプト）。
+- 実運用の推奨: 対話を伴うため、フォルダ監視は polling / `--run-once` での利用を推奨します
+  （watchdog はバックグラウンドスレッドで動作し、稀にプロンプトが重なる可能性があります）。
+
 ## Web UI 運用 (Issue #56)
 
 - 起動: `uv run python main.py --serve [--port 8000] [--db-path data/db.sqlite3]`

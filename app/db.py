@@ -425,8 +425,29 @@ def insert_user(db_path: str | Path, user_id: str, name: str) -> None:
         conn.close()
 
 
+def escape_like(value: str) -> str:
+    """Escape SQLite LIKE wildcards for use with ``LIKE ? ESCAPE '\\'``.
+
+    ``%`` / ``_`` are LIKE wildcards and ``\\`` is the escape character itself,
+    so all three must be escaped before embedding a raw string (e.g. a file
+    stem) into a LIKE pattern.
+
+    Args:
+        value: Raw string to embed in a LIKE pattern.
+
+    Returns:
+        str: Escaped string safe to use as a LIKE pattern fragment.
+    """
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def get_receipt_by_source_path(db_path: str | Path, source_path: str) -> Optional[Dict[str, Any]]:
     """Retrieve a receipt by its source_path.
+
+    Falls back to a stem-based LIKE match so that a receipt is found even when
+    the file extension differs. LIKE wildcards in the stem (``%`` / ``_``) are
+    escaped, and the exact match takes precedence over LIKE matches with a
+    deterministic ``ORDER BY`` so the returned row is stable.
 
     Args:
         db_path: Path to the SQLite database.
@@ -446,9 +467,11 @@ def get_receipt_by_source_path(db_path: str | Path, source_path: str) -> Optiona
             """
             SELECT id, source_path, ocr_json, normalized_json, clinic_id, created_at
             FROM receipts
-            WHERE source_path = ? OR source_path LIKE ?
+            WHERE source_path = ? OR source_path LIKE ? ESCAPE '\\'
+            ORDER BY CASE WHEN source_path = ? THEN 0 ELSE 1 END, id
+            LIMIT 1
             """,
-            (source_path, f"%/{stem}.%"),
+            (source_path, f"%/{escape_like(stem)}.%", source_path),
         )
         row = cursor.fetchone()
         if row is None:

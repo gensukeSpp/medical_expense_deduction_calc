@@ -1,7 +1,9 @@
 """template_history 参照判定（Issue #64）と structured 確定後の後処理。
 
 structured data の name / amount 抽出値が壊れている可能性を y 座標で判定し、
-基準に適合した場合のみ template_history の最新 coords_corrections を表示する。
+基準に適合した場合のみ参照判定結果（clinic / anomalies / version）をログ表示する。
+※ Issue #77（2026-12-10 ユーザーフィードバック）により ``coords_corrections``
+（生 box 座標）のログ表示は廃止した。補正前後の値の表示は #77 の承認 UI が担う。
 
 本 Issue は表示のみ。値や ``templates.coords_corrections`` は書き換えない。
 
@@ -191,7 +193,10 @@ ClinicLookup = Callable[[Any, str], Optional[str]]
 
 
 class TemplateHistoryReferenceChecker:
-    """判定基準に適合したとき template_history の最新 coords を表示する。"""
+    """判定基準に適合したとき参照判定結果（clinic / anomalies / version）を表示する。
+
+    ※ coords_corrections（生 box 座標）の表示は #77（2026-12-10）で廃止した。
+    """
 
     def __init__(
         self,
@@ -263,10 +268,11 @@ class TemplateHistoryReferenceChecker:
         if history is None:
             return None
 
+        # Issue #77（2026-12-10 ユーザーフィードバック）: coords_corrections の表示は不要
+        # （補正前後の値は #77 の承認 UI が before -> after で示すため、生 coords の出力は廃止）。
         self._log(
             f"[template_history] 参照判定: clinic={clinic_name.replace(chr(10), ' ')} "
-            f"clinic_id={clinic_id} anomalies={anomalies} version={history.get('version')} "
-            f"coords={history.get('coords_corrections')}"
+            f"clinic_id={clinic_id} anomalies={anomalies} version={history.get('version')}"
         )
         return history
 
