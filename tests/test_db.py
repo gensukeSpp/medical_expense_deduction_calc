@@ -11,6 +11,8 @@ from app.db import (
     get_read_only_db_connection,
     insert_receipt,
     get_receipt,
+    get_receipt_by_source_path,
+    escape_like,
     upsert_clinic,
     get_clinic_by_name,
     get_clinic_by_id,
@@ -102,6 +104,82 @@ def test_insert_and_get_receipt(temp_db: Path) -> None:
     assert receipt["ocr_json"] == ocr_json
     assert receipt["normalized_json"] == normalized_json
     assert receipt["clinic_id"] == clinic_id
+
+
+def test_escape_like() -> None:
+    """LIKE wildcards and the escape character itself are escaped (PR #78 L1)."""
+    assert escape_like("IMG_001") == "IMG\\_001"
+    assert escape_like("100%clinic") == "100\\%clinic"
+    assert escape_like("back\\slash") == "back\\\\slash"
+    assert escape_like("plain-stem") == "plain-stem"
+
+
+def test_get_receipt_by_source_path_like_escape_wildcards(temp_db: Path) -> None:
+    """Stem wildcards must not act as LIKE patterns; extension fallback still works."""
+    upsert_clinic(temp_db, "clinic-1", "Clinic 1")
+    insert_receipt(
+        temp_db,
+        "receipt-1",
+        "dir/IMG_001.png",
+        {"words": []},
+        {"clinic": "Clinic 1"},
+        "clinic-1",
+    )
+
+    # "_" must not match an arbitrary single character (IMGX001 != IMG_001).
+    assert get_receipt_by_source_path(temp_db, "dir/IMGX001.jpg") is None
+
+    # Extension-different fallback by stem still matches.
+    receipt = get_receipt_by_source_path(temp_db, "dir/IMG_001.jpg")
+    assert receipt is not None
+    assert receipt["id"] == "receipt-1"
+
+
+def test_get_receipt_by_source_path_like_escape_percent(temp_db: Path) -> None:
+    """A "%" in the stem must not behave as a LIKE wildcard."""
+    upsert_clinic(temp_db, "clinic-1", "Clinic 1")
+    insert_receipt(
+        temp_db,
+        "receipt-1",
+        "dir/100%clinic.png",
+        {"words": []},
+        {"clinic": "Clinic 1"},
+        "clinic-1",
+    )
+
+    # "%" must not match an arbitrary string (100Xclinic != 100%clinic).
+    assert get_receipt_by_source_path(temp_db, "dir/100Xclinic.jpg") is None
+
+    receipt = get_receipt_by_source_path(temp_db, "dir/100%clinic.jpg")
+    assert receipt is not None
+    assert receipt["id"] == "receipt-1"
+
+
+def test_get_receipt_by_source_path_exact_match_preferred(temp_db: Path) -> None:
+    """Exact source_path match wins over stem-based LIKE matches deterministically."""
+    upsert_clinic(temp_db, "clinic-1", "Clinic 1")
+    # Inserted first: a LIKE-only candidate with a smaller rowid.
+    insert_receipt(
+        temp_db,
+        "receipt-like",
+        "dir/IMG_001.png",
+        {"words": []},
+        {"clinic": "Clinic 1"},
+        "clinic-1",
+    )
+    # Exact match for the queried path.
+    insert_receipt(
+        temp_db,
+        "receipt-exact",
+        "dir/IMG_001.jpg",
+        {"words": []},
+        {"clinic": "Clinic 1"},
+        "clinic-1",
+    )
+
+    receipt = get_receipt_by_source_path(temp_db, "dir/IMG_001.jpg")
+    assert receipt is not None
+    assert receipt["id"] == "receipt-exact"
 
 
 def test_clinic_upsert(temp_db: Path) -> None:
