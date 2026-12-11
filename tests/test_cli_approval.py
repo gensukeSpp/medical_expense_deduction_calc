@@ -18,6 +18,7 @@ from app.db_migrations import run_migrations
 from app.cli_approval import (
     _resolve_receipt_id,
     reset_approval_decisions,
+    reset_evaluation_cache,
     run_cli_approval,
     run_cli_approval_for_image,
 )
@@ -244,10 +245,12 @@ def test_default_asker_returns_none_on_abort(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_decisions():
-    """テスト間で判断済みセット（process 内 dedup メモリ）を分離する。"""
+    """テスト間で判断済み・評価済みセット（process 内 dedup メモリ）を分離する。"""
     reset_approval_decisions()
+    reset_evaluation_cache()
     yield
     reset_approval_decisions()
+    reset_evaluation_cache()
 
 
 def _setup_approval_env(temp_db, tmp_path):
@@ -338,7 +341,13 @@ def test_cancelled_image_is_not_asked_again(temp_db, tmp_path):
 
 
 def test_non_interactive_skip_is_not_recorded_as_decision(temp_db, tmp_path):
-    """skipped_non_interactive は判断ではないため記録しない。後に対話可能になった時点で要求しうる。"""
+    """skipped_non_interactive は判断ではないため _DECIDED には記録しない。
+
+    PR #78 レビュー M3: _EVALUATED には記録されるため、同一 mtime バージョンの
+    再呼出は "already_evaluated" となる（対話可能になっても再要求しない）。
+    """
+    import app.cli_approval as mod
+
     image, service = _setup_approval_env(temp_db, tmp_path)
     asker = MagicMock(return_value=True)
     first = run_cli_approval_for_image(
@@ -346,11 +355,14 @@ def test_non_interactive_skip_is_not_recorded_as_decision(temp_db, tmp_path):
     )
     assert first == "skipped_non_interactive"
     asker.assert_not_called()
+    # 判断ではないため _DECIDED には記録されない
+    assert str(tmp_path / "IMG_1_123-raw_data.json") not in mod._DECIDED
+    # M3: _EVALUATED には記録され、再評価しない
     second = run_cli_approval_for_image(
         image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True
     )
-    assert second == "approved"
-    asker.assert_called_once()
+    assert second == "already_evaluated"
+    asker.assert_not_called()
 
 
 # ── PR #78 レビュー M2: 承認フローの例外吸収 ──────────────
@@ -422,3 +434,105 @@ def test_error_is_recorded_and_not_repeated(temp_db, tmp_path):
     assert first == "error"
     second = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
     assert second == "already_decided"
+
+
+# ── PR #78 レビュー M3: raw mtime 単位での評価済みキャッシュ ──────────────
+
+
+class _NoneBuildService:
+    """build_proposal が None を返す service stub（補正案なしを模擬）。"""
+
+    def build_proposal(self, *args, **kwargs):
+        return None
+
+    def approve(self, *args, **kwargs):  # pragma: no cover - 到達しない
+        raise AssertionError("approve must not be called")
+
+
+def test_evaluation_cache_no_proposal(temp_db, tmp_path):
+    """no_proposal の結果は _EVALUATED に記録され、再呼出では already_evaluated を返す。"""
+    import app.cli_approval as mod
+
+    image, _service = _setup_approval_env(temp_db, tmp_path)
+    svc = _NoneBuildService()
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert first == "no_proposal"
+    assert str(tmp_path / "IMG_1_123-raw_data.json") in mod._EVALUATED
+    second = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert second == "already_evaluated"
+
+
+def test_evaluation_cache_skipped_non_interactive(temp_db, tmp_path):
+    """skipped_non_interactive の結果も _EVALUATED に記録され、再呼出では already_evaluated を返す。"""
+    image, service = _setup_approval_env(temp_db, tmp_path)
+    asker = MagicMock(return_value=True)
+    first = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: False
+    )
+    assert first == "skipped_non_interactive"
+    second = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True
+    )
+    assert second == "already_evaluated"
+    asker.assert_not_called()
+
+
+def test_evaluation_cache_mtime_change(temp_db, tmp_path):
+    """mtime 変化時は key が変わり再評価される（already_evaluated にならない）。"""
+    from app.db import insert_receipt
+
+    image, _service = _setup_approval_env(temp_db, tmp_path)
+    svc = _NoneBuildService()
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert first == "no_proposal"
+
+    # 画像を差し替え（mtime 変化）→ raw / structured / receipt を新バージョンで用意
+    os.utime(image, (456, 456))
+    raw2 = tmp_path / "IMG_1_456-raw_data.json"
+    raw2.write_text(json.dumps([_entry("山田太郎", 100, 110)], ensure_ascii=False), encoding="utf-8")
+    structured2 = tmp_path / "IMG_1_456-structured_data.json"
+    structured2.write_text(
+        json.dumps({"clinic": "X", "name": "", "amount": 3800}, ensure_ascii=False), encoding="utf-8"
+    )
+    insert_receipt(temp_db, "R2", str(raw2), None, {"name": "", "amount": 3800})
+    second = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert second == "no_proposal"  # 再評価される（already_evaluated ではない）
+
+
+def test_reset_evaluation_cache(temp_db, tmp_path):
+    """reset_evaluation_cache() で _EVALUATED が空になり、再評価される。"""
+    import app.cli_approval as mod
+
+    image, _service = _setup_approval_env(temp_db, tmp_path)
+    svc = _NoneBuildService()
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert first == "no_proposal"
+    assert mod._EVALUATED
+    mod.reset_evaluation_cache()
+    assert mod._EVALUATED == set()
+    second = run_cli_approval_for_image(image, tmp_path, temp_db, service=svc, can_prompt=lambda: True)
+    assert second == "no_proposal"  # already_evaluated ではない（再評価された）
+
+
+def test_evaluation_and_decided_exclusive(temp_db, tmp_path):
+    """no_proposal は _EVALUATED のみ、approved は _DECIDED のみに記録される（排他）。"""
+    import app.cli_approval as mod
+
+    raw_key = str(tmp_path / "IMG_1_123-raw_data.json")
+    image, service = _setup_approval_env(temp_db, tmp_path)
+
+    # no_proposal 経路: _EVALUATED のみに記録される
+    first = run_cli_approval_for_image(image, tmp_path, temp_db, service=_NoneBuildService(), can_prompt=lambda: True)
+    assert first == "no_proposal"
+    assert raw_key in mod._EVALUATED
+    assert raw_key not in mod._DECIDED
+
+    # approved 経路: _DECIDED のみに記録される（キャッシュをリセットして再評価させる）
+    mod.reset_evaluation_cache()
+    asker = MagicMock(return_value=True)
+    second = run_cli_approval_for_image(
+        image, tmp_path, temp_db, asker=asker, service=service, can_prompt=lambda: True
+    )
+    assert second == "approved"
+    assert raw_key in mod._DECIDED
+    assert raw_key not in mod._EVALUATED

@@ -14,6 +14,11 @@ Web 経路（WatchController -> watcher.scan_and_process）は on_processed を�
 記録し、再スキャン（polling watcher のサイクル等）では再表示せず "already_decided" で
 抜ける。画像が差し替えられ（mtime 変化）た場合は新しい判断対象になる。
 
+補正案がない画像や非対話環境でも毎サイクル build_proposal が走るのを防ぐため、
+"no_proposal" / "skipped_non_interactive" の結果も {stem}_{mtime} キーで
+_EVALUATED に記録する（PR #78 レビュー M3）。これにより同一バージョンの
+画像に対する不要な I/O・DB 参照・ログ出力を抑制する。
+
 承認フローの例外（build_proposal / approve / receipt 特定等）は入口
 （run_cli_approval_for_image）で吸収し、"error" を返す（PR #78 レビュー M2）。
 単一画像経路で処理成功後に異常終了しない、Watcher 経路で例外が scan_and_process の
@@ -40,6 +45,7 @@ CliApprovalStatus = Literal[
     "approved",
     "approve_failed",
     "already_decided",
+    "already_evaluated",
     "error",
 ]
 
@@ -62,6 +68,21 @@ _JUDGMENT_STATUSES = frozenset({"approved", "rejected", "cancelled", "approve_fa
 # （PR #78 レビュー M2: 例外が毎サイクル再発してログが増幅するのを防ぐ。
 # 画像の差し替え = mtime 変化で新キーになるため、恒久スキップにはならない）。
 _RECORDED_STATUSES = _JUDGMENT_STATUSES | {"error"}
+
+# _EVALUATED に記録するステータス（PR #78 レビュー M3）。
+# no_proposal（補正案なし）と skipped_non_interactive（非対話）は判断ではないが、
+# 同一 mtime バージョンでの再評価（build_proposal 再実行による I/O・DB 参照・ログ増幅）を防ぐ。
+_EVALUATED_STATUSES = frozenset({"no_proposal", "skipped_non_interactive"})
+
+# 「評価済み」セット: no_proposal / skipped_non_interactive を記録し、
+# 同一 mtime バージョンの再評価を防ぐ（PR #78 レビュー M3）。
+# キーは canonical raw パス（{stem}_{mtime}-raw_data.json）。
+_EVALUATED: set[str] = set()
+
+
+def reset_evaluation_cache() -> None:
+    """評価済みセットを空にする。テスト分離用。"""
+    _EVALUATED.clear()
 
 
 def reset_approval_decisions() -> None:
@@ -217,7 +238,9 @@ def run_cli_approval_for_image(
 
     同じ画像に同じ判断を二度要求しない（2026-12-10 ユーザーフィードバック）。
     判断済み（approved / rejected / cancelled / approve_failed）の画像は
-    "already_decided" として再表示しない。
+    "already_decided" として再表示しない。また補正案なし（no_proposal）や
+    非対話スキップ（skipped_non_interactive）も評価済みとして _EVALUATED に記録し、
+    同一 mtime バージョンの再呼出は "already_evaluated" で抜ける（PR #78 レビュー M3）。
 
     Args:
         image_path: 処理済みの入力画像パス。
@@ -226,7 +249,8 @@ def run_cli_approval_for_image(
         asker / display / can_prompt / service: run_cli_approval へそのまま渡す。
 
     Returns:
-        ステータス文字列（run_cli_approval のものに加え "already_decided" / "error"）。
+        ステータス文字列（run_cli_approval のものに加え "already_decided" /
+        "already_evaluated" / "error"）。
         承認フローの例外は吸収され "error" として返る（呼出側の処理結果に影響させない）。
     """
     if db_path is None:
@@ -246,6 +270,11 @@ def run_cli_approval_for_image(
     if str(raw_path) in _DECIDED:
         LOG.info("[cli_approval] already decided for %s; skip approval prompt", raw_path)
         return "already_decided"
+
+    # PR #78 レビュー M3: 評価済み（no_proposal / skipped_non_interactive）もキャッシュ。
+    if str(raw_path) in _EVALUATED:
+        LOG.info("[cli_approval] already evaluated for %s; skip re-evaluation", raw_path)
+        return "already_evaluated"
 
     # PR #78 レビュー M2: 承認フローの例外を入口で吸収する。単一画像経路では処理成功後に
     # 異常終了させない、Watcher 経路では例外が scan_and_process の except へ伝播して
@@ -288,4 +317,8 @@ def run_cli_approval_for_image(
     if status in _RECORDED_STATUSES:
         # 判断（または error）を _DECIDED に記録し、再スキャンでの再表示・再試行を防ぐ。
         _DECIDED.add(str(raw_path))
+    if status in _EVALUATED_STATUSES:
+        # PR #78 レビュー M3: 評価済み（no_proposal / skipped_non_interactive）も記録し、
+        # 同一 mtime バージョンの再評価（build_proposal 再実行）を防ぐ。
+        _EVALUATED.add(str(raw_path))
     return status

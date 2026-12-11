@@ -1,6 +1,6 @@
 ---
 created: 2026-12-10
-updated: 2026-12-10（PR #78 レビュー M2: 例外吸収 "error" ステータス追加）
+updated: 2026-12-11（PR #78 レビュー M3: 評価済みキャッシュ "already_evaluated" 追加）
 ---
 
 # template_history 補正の CLI 承認 UI 仕様（Issue #77）
@@ -35,6 +35,7 @@ CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_pro
         └─ run_cli_approval_for_image
              ├─ パス導出（{stem}_{mtime}-raw_data.json / -structured_data.json）
              ├─ 判断済みチェック（raw パスが _DECIDED にあれば "already_decided"）
+             ├─ 評価済みチェック（raw パスが _EVALUATED にあれば "already_evaluated"。PR #78 レビュー M3）
              ├─ receipt_id 解決（正規名 → preprocessed フォールバック）
              ├─ build_proposal → None なら何も表示せず終了（"no_proposal"）
              ├─ 差分表示（name / amount: before -> after）
@@ -57,6 +58,7 @@ CLI Watcher (watcher.py) ────┘    (承認 UI 本体)         build_pro
 | `approved` | service.approve が True（templates + receipts + structured ファイル反映済み） | あり |
 | `approve_failed` | service.approve が False。DB は更新済みだが structured ファイル反映失敗の可能性あり（警告ログで示す） | 可能性あり |
 | `already_decided` | この画像（mtime バージョン）の判断済み（2026-12-10 フィードバック: 再要求しない） | なし |
+| `already_evaluated` | この画像（mtime バージョン）の評価済み（`no_proposal` / `skipped_non_interactive` を `_EVALUATED` に記録済み。PR #78 レビュー M3）。再評価（`build_proposal` 再実行）をしない | なし |
 | `error` | 承認フロー内で例外（build_proposal / approve / receipt 特定等）。例外は吸収されログ（exception）に出る。呼出側の処理結果には影響しない | なし（approve 途中の例外は部分反映の可能性あり。警告ログで示す） |
 
 ## hook 点
@@ -116,9 +118,14 @@ INSERT するため、昇格後も receipt 行の `source_path` は preprocessed
 
 - `app/cli_approval.py` のプロセス内メモリ `_DECIDED`（set）に判断を記録する。
   キーは canonical raw パス（`{stem}_{mtime}-raw_data.json`）= 画像の mtime バージョン。
-- ユーザーの判断を表すステータスのみ記録する: `approved` / `rejected` /
-  `cancelled` / `approve_failed`。`no_proposal`（補正案なし）と `skipped_non_interactive`
-  （非対話）は判断ではないため記録しない（後に対話可能になった時点で要求しうる）。
+- ユーザーの判断を表すステータスのみ `_DECIDED` に記録する: `approved` / `rejected` /
+  `cancelled` / `approve_failed`。
+- **評価済みキャッシュ（PR #78 レビュー M3）**: `no_proposal`（補正案なし）と
+  `skipped_non_interactive`（非対話）は判断ではないため `_DECIDED` には記録しないが、
+  別キャッシュ `_EVALUATED` に記録する。同一 mtime バージョンの再呼出は
+  `already_evaluated` で抜け、`build_proposal` の再実行（DB 参照・ファイル読込・ログ出力）
+  を防ぐ。画像の差し替え（mtime 変化）で新キーになり再評価される。
+  テスト分離用の `reset_evaluation_cache()` を公開する。
 - 判断済みの画像が再スキャンされた場合、`run_cli_approval_for_image` は表示・プロンプトを
   行わず `already_decided` を返す。
 - 画像の差し替え（mtime 変化）はキーが変わり、新しい判断対象になる。
@@ -216,7 +223,9 @@ proposal 一式（`approved_coords` + `corrections`）を原子的に反映す�
   直列化することで解消済み（PR #78 レビュー M1。`on_processed` を明示注入した場合は注入側の責任）。
 - **同一画像の再スキャン**: output 既存スキップ後も on_processed は success 扱いで呼ばれるが、
   判断済みメモリ（`_DECIDED`）により `already_decided` として再表示しない（2026-12-10
-  フィードバック対応。上記「同じ画像に同じ判断を二度要求しない」節）。プロセスをまたぐ
+  フィードバック対応。上記「同じ画像に同じ判断を二度要求しない」節）。補正案なし・非対話の
+  画像も評価済みメモリ（`_EVALUATED`）により `already_evaluated` として再評価しない
+  （PR #78 レビュー M3）。プロセスをまたぐ
   別プロセスでの再実行ではメモリがリセットされるため再提案されうるが、
   これはユーザーが明示的に再実行した場合なので再判断は妥当。承認により template version が上がるのは、
   実際に対応した補正が反映された場合のみ。
@@ -235,7 +244,7 @@ proposal 一式（`approved_coords` + `corrections`）を原子的に反映す�
 
 ## 検証結果
 
-- `uv run pytest tests/test_cli_approval.py -q` → 21 passed（初期 13 + dedup 4 + M2 例外吸収 4）
+- `uv run pytest tests/test_cli_approval.py -q` → 26 passed（初期 13 + dedup 4 + M2 例外吸収 4 + M3 評価済みキャッシュ 5）
 - `uv run pytest tests/test_processor.py -q` → 3 passed（既存 2 + M2 フック例外吸収 1）
 - `uv run pytest tests/test_watcher_integration.py -q` → 12 passed（既存 10 + M1 直列化 2）
 - `uv run pytest tests/test_template_history_reference.py -q` → 33 passed（coords 出力廃止でも維持）
@@ -243,6 +252,10 @@ proposal 一式（`approved_coords` + `corrections`）を原子的に反映す�
 - dedup テスト（tests/test_cli_approval.py 末尾 4 件）: 承認 / 拒否 / キャンセル後の再スキャンが
   `already_decided` になること、`skipped_non_interactive` が判断として記録されないことを固定。
   autouse fixture でテスト間の `_DECIDED` 分離を保証。
+- M3 評価済みキャッシュテスト（2026-12-11 追加 5 件）: `no_proposal` / `skipped_non_interactive`
+  が `_EVALUATED` に記録され再呼出が `already_evaluated` になること、mtime 変化で再評価されること、
+  `reset_evaluation_cache()` の動作、`_EVALUATED` と `_DECIDED` の排他性を固定。
+  autouse fixture で `_EVALUATED` もテスト間分離。
 - M1 直列化テスト（tests/test_watcher_integration.py 末尾 2 件）: 承認ワーカー
   （`_start_serialized_approval_worker`）が同時に 1 件しか実行しないこと、`run_watchdog` の
   既定 callback が直列化ワーカーを起動し、複数の `_delayed` スレッドから同時に
