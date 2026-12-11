@@ -176,6 +176,19 @@ def run_loop(
     preprocess_force: bool = False,
     on_processed: "Callable[[Path], Any] | None" = None,
 ):
+    """Run a polling watcher loop.
+
+    Args:
+        on_processed: Issue #77 の CLI 承認コールバック。未指定時は既定コールバック
+            （``run_cli_approval_for_image`` の遅延 import 版）を組込む
+            （Web 経路は渡さないため発火しない）。
+
+    Note (PR #78 レビュー L3): 承認プロンプト（questionary）は ``scan_and_process``
+    内で同期実行されるため、承認待ちの間は polling ループがブロックされ、
+    新規画像の処理が止まる。これは設計上の許容とする（CLI 対話運用では承認を
+    最優先し、新規画像は次サイクルで処理される。承認の直列化は M1 の専用ワーカー
+    が担い、polling ループ自体の非同期化は行わない）。
+    """
     LOG.info("Starting watcher: input=%s output=%s processed=%s", input_dir, output_dir, processed_dir)
 
     # Issue #77: CLI watcher は既定で補正承認コールバックを組み込む（Web は渡さないため発火しない）

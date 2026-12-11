@@ -1,6 +1,6 @@
 ---
 created: 2026-12-10
-updated: 2026-12-11（PR #78 レビュー M3: 評価済みキャッシュ "already_evaluated" 追加）
+updated: 2026-12-11（PR #78 レビュー M3: 評価済みキャッシュ "already_evaluated" 追加 / L3: polling 同期ブロックを設計上の許容として明記）
 ---
 
 # template_history 補正の CLI 承認 UI 仕様（Issue #77）
@@ -217,6 +217,12 @@ proposal 一式（`approved_coords` + `corrections`）を原子的に反映す�
 
 - **補正後値の「正しさ」は保証されない**（#75 の決定事項と同じ）: UI 承認が最終判断。
   既定「いいえ」で誤承認を防ぐ。
+- **polling ループの同期ブロックは設計上の許容（PR #78 レビュー L3）**: 承認プロンプト
+  （questionary）は `scan_and_process` 内で同期実行されるため、承認待ちの間は polling
+  ループがブロックされ、新規画像の処理が止まる。**新規画像の遅延を許容する**（CLI 対話
+  運用では承認を最優先し、新規画像は次サイクルで処理される）。承認の同時発火防止は
+  M1 の専用ワーカー直列化が担い、polling ループ自体の非同期化（ワーカースレッド化等）
+  は行わない。`run_loop` の docstring にも同旨を記載。
 - **watchdog スレッドからの対話**: `run_watchdog` の `_delayed` はバックグラウンドスレッドで
   処理する。TTY では stdin から questionary が読めるため動作する。複数イベントの同時発火による
   プロンプトの重なりは、既定 callback を専用ワーカー 1 本（queue.Queue + daemon スレッド）へ
