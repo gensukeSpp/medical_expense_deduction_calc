@@ -53,10 +53,12 @@ Phase 1（読み込み、抽出、修正、キャッシュ）のみを実装。�
 │   │   ├── watch_controller.py           # Web UI からの watch 操作 (Issue #56)
 │   │   ├── template_history_reference.py # template_history 参照判定・表示 [Issue #64]
 │   │   ├── correction_proposal_service.py # template_history 補正計算・承認・DB反映 [Issue #75]
+│   │   ├── correction_approval_service.py # template_history 補正の Web 承認オーケストレーター [Issue #79]
 │   │
 │   └── web/                   # Web UI (FastAPI + Jinja2)
 │       ├── server.py          # FastAPI アプリ作成
-│       └── templates/         # HTML テンプレート (list.html / list_table.html = 月別一覧 [Issue #54])
+│       └── templates/         # HTML テンプレート (list.html / list_table.html = 月別一覧 [Issue #54] /
+│                              #   corrections.html = 補正案カード断片 [Issue #79])
 │
 ├── docs/
 │   ├── DEVELOPMENT.md         # 開発環境セットアップ
@@ -304,6 +306,7 @@ refactor #<issue>: <description>
   - template_history 参照判定仕様: `specs/template-history-reference-spec.md`
   - template_history 補正計算・承認・DB反映仕様: `specs/template-history-correction-approval-spec.md`
   - template_history 補正の CLI 承認: `specs/template-history-cli-approval-spec.md`
+  - template_history 補正の Web 承認: `specs/template-history-web-approval-spec.md`
   - proximity 閾値の目的別定数・epsilon・Web 書き込みスコープ: `specs/proximity-threshold-spec.md`
   - 重要な設計判断: `.hermes/rules/design-decisions.md`
 
