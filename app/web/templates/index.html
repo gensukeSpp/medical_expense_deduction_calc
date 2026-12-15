@@ -69,6 +69,23 @@
             return resp;
         }
 
+        async function decideCorrection(fileStem, action) {
+            try {
+                const resp = await fetch('/corrections/' + encodeURIComponent(fileStem) + '/' + action, { method: 'POST' });
+                if (!resp.ok) {
+                    let detail = String(resp.status);
+                    try {
+                        const j = await resp.json();
+                        if (j.detail) { detail = j.detail; }
+                    } catch (e) { /* JSON でなければステータス番号のまま */ }
+                    throw new Error(detail);
+                }
+                const region = document.getElementById('correction-region');
+                if (region) { region.innerHTML = await resp.text(); }
+                showError('');
+            } catch (e) { showError(e.message); }
+        }
+
         async function pollStatus() {
             try {
                 applyStatus(await fetchStatus());
@@ -178,6 +195,14 @@
                 });
             }
 
+            // 補正案の承認/拒否: fetch POST + 断片 swap（Issue #79）
+            document.addEventListener('click', async (e) => {
+                const btn = e.target.closest('.correction-approve, .correction-reject');
+                if (!btn) { return; }
+                const action = btn.classList.contains('correction-approve') ? 'approve' : 'reject';
+                await decideCorrection(btn.dataset.fileStem, action);
+            });
+
             pollStatus();
         });
     </script>
@@ -240,6 +265,11 @@
     <div id="status-bar" style="width:100%; border:1px solid #ccc; padding:8px; margin-bottom:12px; box-sizing:border-box;">
         watch: {{ 'ON' if ctl.watch_on else 'OFF' }} / process: {{ '実行中' if ctl.is_processing else '待機中' }}
         {% if ctl.last_error %} / エラー: {{ ctl.last_error }}{% endif %}
+    </div>
+
+    <!-- 補正案セクション（Issue #79）: 表示名一覧の直上。承認/拒否は fetch 基（htmx ではない） -->
+    <div id="correction-region">
+        {% include "corrections.html" %}
     </div>
 
     {% if items %}

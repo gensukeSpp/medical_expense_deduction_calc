@@ -1316,3 +1316,151 @@ def test_config_db_create_path_rejects_existing_db(tmp_path):
         assert st["has_db"] is False
     # 既存ファイルの内容は変わらない
     assert existing.read_bytes() == before
+
+
+# --- Issue #79: template_history 補正案の Web 承認 UI / API ---
+
+
+def _correction_box(y0: int, y1: int) -> list:
+    return [[0, y0], [100, y0], [100, y1], [0, y1]]
+
+
+@pytest.fixture
+def correction_env(tmp_path: Path):
+    """補正候補が作られるフルセット（tests/test_correction_approval_service.py と同じ形状）。"""
+    import json as _json
+    from types import SimpleNamespace
+
+    from app.db import insert_receipt, insert_template_history, upsert_clinic, upsert_template
+
+    db = tmp_path / "corr_db.sqlite3"
+    run_migrations(db, SCHEMA_PATH)
+    out_dir = tmp_path / "output_json"
+    out_dir.mkdir()
+
+    upsert_clinic(db, "c1", "あおばクリニック")
+    hist_coords = {"name": _correction_box(100, 110), "amount": _correction_box(15, 25)}
+    upsert_template(db, "t1", "c1", 1, {"name": _correction_box(900, 910)}, coord_basis="topmost")
+    insert_template_history(db, "h1", "t1", "c1", 1, hist_coords, _json.dumps(["name", "amount"]))
+
+    raw_path = out_dir / "IMG_001_100-raw_data.json"
+    structured_path = out_dir / "IMG_001_100-structured_data.json"
+    entries = [
+        {"text": "山田太郎", "confidence": 0.9, "box": _correction_box(100, 110)},
+        {"text": "-様", "confidence": 0.9, "box": _correction_box(500, 510)},
+        {"text": "3,800円", "confidence": 0.9, "box": _correction_box(15, 25)},
+    ]
+    structured = {"name": "山田", "clinic": "あおばクリニック", "amount": 3500, "date": "2026-01-15"}
+    write_json_atomic(raw_path, entries)
+    write_json_atomic(structured_path, structured)
+    insert_receipt(db, "R1", str(raw_path), None, dict(structured))
+    return SimpleNamespace(
+        db=db,
+        out_dir=out_dir,
+        file_stem="IMG_001_100",
+        structured_path=structured_path,
+        hist_coords=hist_coords,
+    )
+
+
+@pytest.fixture
+def correction_client(correction_env):
+    """補正候補環境込みの TestClient。in-memory 拒否記録（Q3=A）を分離する。"""
+    from app.services.correction_approval_service import reset_rejections
+
+    reset_rejections()
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=str(correction_env.db))
+    with TestClient(app) as c:
+        yield c
+    reset_rejections()
+
+
+def _template_version(db: Path) -> int:
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_index_page_shows_correction_card(correction_client):
+    """受け入れ条件: トップページの表示名一覧の上部で差分フィールドと補正前後を確認できる + 明示的な承認/拒否ボタン。"""
+    resp = correction_client.get("/")
+    assert resp.status_code == 200
+    assert "あおばクリニック" in resp.text
+    assert "name: 山田 → 山田太郎" in resp.text
+    assert "amount: 3500 → 3800" in resp.text
+    # 明示的な承認・拒否ボタンが存在する（fetch 基: data-file-stem + イベント委譲。form ではない）
+    assert "correction-approve" in resp.text
+    assert 'data-file-stem="IMG_001_100"' in resp.text
+    assert "correction-reject" in resp.text
+    # 補正セクションは表示名一覧の直上
+    assert '<div id="correction-region">' in resp.text
+    assert "表示名" in resp.text
+
+
+def test_index_no_card_when_no_proposal(client):
+    """受け入れ条件: 候補なし（raw/receipt 無し）→ 承認カードが表示されない。"""
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "補正候補はありません" in resp.text
+    assert "correction-card" not in resp.text
+
+
+def test_render_does_not_approve(correction_client, correction_env):
+    """受け入れ条件: 表示・fetch 再描画だけでは承認済みにならない（GET は DB 不変）。"""
+    assert correction_client.get("/").status_code == 200
+    assert _template_version(correction_env.db) == 1
+
+
+def test_get_corrections_fragment(correction_client):
+    """GET /corrections は断片のみを返す。"""
+    resp = correction_client.get("/corrections")
+    assert resp.status_code == 200
+    assert "<html" not in resp.text.lower()
+    assert "name: 山田 → 山田太郎" in resp.text
+
+
+def test_approve_endpoint_updates_and_returns_fragment(correction_client, correction_env):
+    """明示承認 POST → 共有反映 + 補正セクション断片（承認カード消滅）。"""
+    resp = correction_client.post("/corrections/IMG_001_100/approve")
+    assert resp.status_code == 200
+    assert "<html" not in resp.text.lower()
+    assert "correction-card" not in resp.text
+    assert "補正候補はありません" in resp.text
+    assert _template_version(correction_env.db) == 2
+    import json as _json
+
+    data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田太郎"
+    assert data["amount"] == 3800
+    # 「同じ画像に同じ判断を二度要求しない」: 承認後の後続 GET / でもカードが出ない（build_proposal 差分なし）
+    resp2 = correction_client.get("/")
+    assert resp2.status_code == 200
+    assert "correction-card" not in resp2.text
+
+
+def test_reject_endpoint_leaves_db_unchanged(correction_client, correction_env):
+    """明示拒否 → DB / structured data 不変 + カード非表示（Q3=A）。"""
+    resp = correction_client.post("/corrections/IMG_001_100/reject")
+    assert resp.status_code == 200
+    assert "<html" not in resp.text.lower()
+    assert "補正候補はありません" in resp.text
+    assert _template_version(correction_env.db) == 1
+    conn = sqlite3.connect(str(correction_env.db))
+    try:
+        hist = conn.execute("SELECT COUNT(*) FROM template_history").fetchone()[0]
+        norm = conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()[0]
+    finally:
+        conn.close()
+    assert hist == 1
+    import json as _json
+
+    assert _json.loads(norm)["name"] == "山田"
+    data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田"
+    # 「同じ画像に同じ判断を二度要求しない」（CLI #77 原則）: 拒否後の後続 GET / でもカードが出ない
+    resp2 = correction_client.get("/")
+    assert resp2.status_code == 200
+    assert "correction-card" not in resp2.text
+    assert "補正候補はありません" in resp2.text

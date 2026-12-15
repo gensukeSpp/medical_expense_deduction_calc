@@ -1,0 +1,22 @@
+{# 補正案断片（Issue #79）。承認/拒否 fetch の swap 対象（#correction-region の innerHTML）。 #}
+{# トップページは htmx ではない: ボタンは data-file-stem 持ち、index.html のイベント委譲が fetch POST する #}
+{% if correction_proposals %}
+<div id="correction-cards">
+    <h3>補正案（template_history）</h3>
+    {% for proposal in correction_proposals %}
+    <div class="correction-card" data-file-stem="{{ proposal.file_stem }}">
+        <p><strong>{{ proposal.clinic }}</strong></p>
+        <ul>
+            {% for field, diff in proposal.corrections.items() %}
+            <li>{{ field }}: {{ diff.before }} → {{ diff.after }}</li>
+            {% endfor %}
+        </ul>
+        {# 明示承認: 表示・選択ではなくボタン押下（POST）のときのみ反映が実行される #}
+        <button type="button" class="correction-approve" data-file-stem="{{ proposal.file_stem }}">はい（承認して反映）</button>
+        <button type="button" class="correction-reject" data-file-stem="{{ proposal.file_stem }}">いいえ（拒否・DB 不変）</button>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<p id="no-correction-candidates">補正候補はありません</p>
+{% endif %}
