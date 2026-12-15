@@ -212,3 +212,92 @@ def test_reject_hides_card_until_reset(proposal_env):
     assert svc.list_pending_proposals() == []
     reset_rejections()
     assert len(svc.list_pending_proposals()) == 1
+
+
+# ── T2: approve（共有反映 + 例外マップ） ────────────────
+
+
+def test_approve_updates_templates_and_structured(proposal_env):
+    """明示承認 → 共有 #75 経由で反映: templates version+1 / 履歴スナップショット / structured 更新 / receipt 行数不変。"""
+    from app.db import get_db_connection
+    from app.services.correction_approval_service import CorrectionApprovalService
+
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db)
+    assert svc.approve(proposal_env.file_stem) is True
+
+    with get_db_connection(proposal_env.db) as conn:
+        t = conn.execute("SELECT version, coords_corrections FROM templates WHERE id='t1'").fetchone()
+        hist_count = conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"]
+        snap = conn.execute(
+            "SELECT change_reason, receipt_id FROM template_history ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        norm = conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()[0]
+        receipts_count = conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"]
+    assert t["version"] == 2
+    assert json.loads(t["coords_corrections"]) == proposal_env.hist_coords
+    assert hist_count == 2  # h1 + 承認スナップショット
+    assert snap["change_reason"] == "template_history_approval"
+    assert snap["receipt_id"] == "R1"
+    assert json.loads(norm)["name"] == "山田太郎"
+    assert receipts_count == 1  # process_input_json 再実行による二重登録なし
+    data = json.loads(proposal_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田太郎"
+    assert data["amount"] == 3800
+
+
+def test_approve_then_no_proposal_again(proposal_env):
+    """承認後は差分なし → build_for_receipt None（再描画でカード消滅・Q5=A）。"""
+    from app.services.correction_approval_service import CorrectionApprovalService
+
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db)
+    assert svc.approve(proposal_env.file_stem) is True
+    assert svc.build_for_receipt(proposal_env.file_stem) is None
+    assert svc.list_pending_proposals("2026-01") == []
+
+
+def test_approve_raises_not_found_when_no_proposal(proposal_env):
+    """候補なし → ProposalNotFoundError（route は 404 へマップ）。"""
+    from app.services.correction_approval_service import (
+        CorrectionApprovalService,
+        ProposalNotFoundError,
+    )
+
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db)
+    with pytest.raises(ProposalNotFoundError):
+        svc.approve("NO_SUCH_STEM")
+
+
+def test_approve_raises_unavailable_when_no_db(proposal_env):
+    """DB 未選択 → CorrectionServiceUnavailable（route は 503 へマップ）。"""
+    from app.services.correction_approval_service import (
+        CorrectionApprovalService,
+        CorrectionServiceUnavailable,
+    )
+
+    svc = CorrectionApprovalService(proposal_env.out_dir, None)
+    with pytest.raises(CorrectionServiceUnavailable):
+        svc.approve(proposal_env.file_stem)
+
+
+def test_approve_raises_conflict_when_shared_approve_fails(proposal_env):
+    """共有 approve が False → CorrectionConflictError（route は 409 へマップ）。fake 注入で DI seams も検証。"""
+    from unittest.mock import MagicMock
+
+    from app.services.correction_approval_service import (
+        CorrectionApprovalService,
+        CorrectionConflictError,
+    )
+
+    fake = MagicMock()
+    fake.build_proposal.return_value = {
+        "clinic": "あおばクリニック",
+        "clinic_id": "c1",
+        "history": {},
+        "corrections": {"name": {"before": "山田", "after": "山田太郎"}},
+        "approved_coords": {"name": _box(100, 110)},
+    }
+    fake.approve.return_value = False
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db, proposal_service=fake)
+    with pytest.raises(CorrectionConflictError):
+        svc.approve(proposal_env.file_stem)
+    fake.approve.assert_called_once()

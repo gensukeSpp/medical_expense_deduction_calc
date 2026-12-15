@@ -153,6 +153,39 @@ class CorrectionApprovalService:
                 proposals.append(proposal)
         return proposals
 
+    def approve(self, file_stem: str) -> bool:
+        """明示承認: proposal を再構築してから共有 approve（#75）で反映する。
+
+        反映対象（templates.coords_corrections + 履歴スナップショット + 受信レシートの
+        structured data）は共有サービス側で単一トランザクション。process_input_json は
+        再実行しない（receipt 二重登録禁止・#75 契約）。
+
+        Raises:
+            CorrectionServiceUnavailable: db_path 未設定（→ route は 503）。
+            ProposalNotFoundError: 補正候補なし / 不正参照（→ route は 404）。
+            CorrectionConflictError: 共有 approve が False（テンプレ未学習・非 topmost・
+                structured ファイル書込失敗等。DB 更新済みだがファイル未反映の
+                部分反映リスクを含む。→ route は 409）。
+
+        Returns:
+            True（反映成功）。False は返さず例外で通知する（route が HTTP エラーにマップするため）。
+        """
+        if self.db_path is None:
+            raise CorrectionServiceUnavailable("DB が設定されていません")
+        proposal = self.build_for_receipt(file_stem)
+        if proposal is None:
+            raise ProposalNotFoundError(f"補正候補がありません: {file_stem}")
+        try:
+            applied = self._proposal().approve(proposal, self.db_path)
+        except ValueError as exc:
+            # 共有 Tx 内の ValueError（receipt 行不在など）は全体ロールバック済み。
+            raise CorrectionConflictError(f"補正の反映に失敗しました: {exc}") from exc
+        if not applied:
+            raise CorrectionConflictError(
+                "補正の反映に失敗しました（テンプレ未学習 / 非 topmost / structured ファイル書込失敗）"
+            )
+        return True
+
     def reject(self, file_stem: str) -> None:
         """明示拒否: 共有 approve を呼ばない（DB 不変）。in-memory 記録でカードを非表示（Q3=A）。"""
         _REJECTED.add(file_stem)
