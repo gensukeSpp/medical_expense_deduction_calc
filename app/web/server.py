@@ -5,7 +5,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from app.calc import available_names
-from app.services.correction_approval_service import CorrectionApprovalService
+from app.services.correction_approval_service import (
+    CorrectionApprovalService,
+    CorrectionConflictError,
+    CorrectionServiceUnavailable,
+    ProposalNotFoundError,
+)
 from app.services.receipt_service import ReceiptService
 from app.services.receipt_list_service import ReceiptListService
 from app.services.template_admin_service import (
@@ -44,6 +49,11 @@ def _parse_names(values: Iterable[Any], known_names: Iterable[str] | None = None
         if raw not in names:
             names.append(raw)
     return names
+
+
+def _is_safe_file_stem(file_stem: str) -> bool:
+    """file_stem が空でなく、パス区切り・バックスラッシュ・`..` を含まないこと（パストラバーサル防止）。"""
+    return bool(file_stem) and "/" not in file_stem and "\\" not in file_stem and ".." not in file_stem
 
 
 def create_app(
@@ -101,6 +111,16 @@ def create_app(
     def _correction_context(service: CorrectionApprovalService) -> dict:
         """補正セクション断片の文脈（描画時全保留案・month なし・Q1c=A）。"""
         return {"correction_proposals": service.list_pending_proposals()}
+
+    def _require_correction_not_busy() -> None:
+        """[Q2=A] ロック中（scan 処理中 / 処理待ち）→ 409（既存 WatchBusyError→409 方針踏襲）。"""
+        if controller.is_processing or controller.pending_process:
+            raise HTTPException(status_code=409, detail=watch_controller.BUSY_MESSAGE)
+
+    def _require_safe_file_stem(file_stem: str) -> None:
+        """パストラバーサル防止: 区切り / `..` を含む file_stem は 400。"""
+        if not _is_safe_file_stem(file_stem):
+            raise HTTPException(status_code=400, detail="不正な file_stem です")
 
     async def _list_context(request: Request, service: ReceiptListService, unprocessed: bool = False) -> dict:
         """クエリ（GET）とフォーム（PUT）の双方から一覧の文脈を構築する。
@@ -191,7 +211,16 @@ def create_app(
         表示・選択だけでは承認にならない（受け入れ条件）。proposal 本体は
         サーバー側で再構築する（クライアントから approved_coords 等を受け取らない = 改ざん防止）。
         """
-        service.approve(file_stem)
+        _require_correction_not_busy()
+        _require_safe_file_stem(file_stem)
+        try:
+            service.approve(file_stem)
+        except CorrectionServiceUnavailable as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except ProposalNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except CorrectionConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return templates.TemplateResponse(
             request=request, name="corrections.html", context=_correction_context(service)
         )
@@ -203,6 +232,8 @@ def create_app(
         service: CorrectionApprovalService = Depends(get_correction_approval_service),
     ):
         """明示拒否: 共有 approve を呼ばない（templates / structured data 不変）。"""
+        _require_correction_not_busy()
+        _require_safe_file_stem(file_stem)
         service.reject(file_stem)
         return templates.TemplateResponse(
             request=request, name="corrections.html", context=_correction_context(service)

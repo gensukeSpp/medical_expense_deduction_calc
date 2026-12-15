@@ -1464,3 +1464,54 @@ def test_reject_endpoint_leaves_db_unchanged(correction_client, correction_env):
     assert resp2.status_code == 200
     assert "correction-card" not in resp2.text
     assert "補正候補はありません" in resp2.text
+
+
+def test_approve_404_when_no_proposal(correction_client):
+    """不正な receipt / 候補なし → 404 + サービス由来 detail（ルーティング 404 と区別できる）。"""
+    resp = correction_client.post("/corrections/NO_SUCH_STEM/approve")
+    assert resp.status_code == 404
+    assert "補正候補がありません" in resp.json()["detail"]
+
+
+def test_approve_503_when_db_not_selected(correction_env):
+    """DB 未選択 → 503（サービス利用不可）。"""
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=None)
+    with TestClient(app) as c:
+        resp = c.post("/corrections/IMG_001_100/approve")
+    assert resp.status_code == 503
+
+
+def test_correction_endpoints_409_when_controller_busy(correction_env):
+    """Q2=A: ロック中（scan 処理中）→ 承認・拒否とも 409（既存 WatchBusyError→409 踏襲）+ DB 不変。"""
+    from app.services.watch_controller import WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    ctl._is_processing = True  # テスト専用注入: scan 処理中を再現
+    app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+    with TestClient(app) as c:
+        approve = c.post("/corrections/IMG_001_100/approve")
+        reject = c.post("/corrections/IMG_001_100/reject")
+    assert approve.status_code == 409
+    assert reject.status_code == 409
+    assert _template_version(correction_env.db) == 1
+
+
+def test_correction_file_stem_guard():
+    """パストラバーサル防止: 区切り / `..` を含む file_stem は route が 400 で拒否する。"""
+    from app.web.server import _is_safe_file_stem
+
+    assert _is_safe_file_stem("IMG_001_100") is True
+    assert _is_safe_file_stem("../etc") is False
+    assert _is_safe_file_stem("a/b") is False
+    assert _is_safe_file_stem("a\\b") is False
+    assert _is_safe_file_stem("") is False
