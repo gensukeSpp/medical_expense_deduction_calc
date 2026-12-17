@@ -22,7 +22,7 @@ structured data（`*-structured_data.json`）の `name` / `amount` の抽出値�
   **`template_history` の最新版を取得する関数は未実装**（追加が必要）。
 - 現実 DB（`data/*.sqlite3`）には templates / template_history は 0 件（新規機能）。実データでの
   `様` / `氏名` / `合計` が box に存在することは `output_json/IMG_20260710_131328_*-raw_data.json`
-  で確認済み（`相原` の y 中心≈124、`様` の y 中心≈122：正常時は極めて近い）。
+  で確認済み（`〇〇` の y 中心≈124、`様` の y 中心≈122：正常時は極めて近い）。
 - ADR 001（`docs/adr/001_*.md`）は「topmost 基準維持、date anchor は今後段階的に書き換え」。
   Issue #64 はその「topmost 強化案 ii」（structured data チェックからの `template_history` 回帰）の実装。
 
@@ -82,7 +82,7 @@ span = max(box 下辺 y) - min(box 上辺 y)   # OCR 全 box から算出（画�
    structured data の判定とログ表示のみで、`app/date_anchor.py` / `coord_basis` / `apply_date_basis_force`
    等の削除は blast radius が大きく、coords 置換（次回 Issue）と同時に行う方が安全。次回 Issue で影響範囲を
    考慮しながら進める。
-2. **値の複数 box 同定**（**決定 2026-11-27: 次回に持ち越し**）: 姓・名が別 box（例: 相原 ／ 学）の場合、
+2. **値の複数 box 同定**（**決定 2026-11-27: 次回に持ち越し**）: 姓・名が別 box（例: 〇〇 ／ 学）の場合、
    `find_value_y()` の「単一 box 完全一致」では値 box を特定できない。本 Issue は表示のみなので
    「値 box 未特定＝異常扱い（保守側）」で実装する。実適用（次回 Issue）で「複数 box の y 代表（全 box の
    y 範囲中央）」へ拡張する。

@@ -68,19 +68,19 @@ def test_extract_clinic_candidates_order_and_boxes():
 
     entries = [
         {
-            "text": "しんかメンタルクリニック",
+            "text": "しん〇〇〇〇〇クリニック",
             "confidence": 0.95,
             "box": [[19, 169], [456, 172], [456, 206], [19, 203]],
         },
         {"text": "2026/09/02", "confidence": 0.90, "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
         {
-            "text": "なの花薬局札幌二十四軒店",
+            "text": "なの花薬局〇〇〇〇〇〇店",
             "confidence": 0.97,
             "box": [[11, 959], [474, 951], [474, 988], [11, 996]],
         },
     ]
     cands = extract_clinic_candidates(entries)
-    assert [c["name"] for c in cands] == ["しんかメンタルクリニック", "なの花薬局札幌二十四軒店"]
+    assert [c["name"] for c in cands] == ["しん〇〇〇〇〇クリニック", "なの花薬局〇〇〇〇〇〇店"]
     assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]
     assert cands[1]["box"] == [[11, 959], [474, 951], [474, 988], [11, 996]]
 
@@ -91,16 +91,16 @@ def test_extract_clinic_candidates_skips_boxless_and_nonmatches():
 
     entries = [
         {
-            "text": "しんかメンタルクリニック",
+            "text": "しん〇〇〇〇〇クリニック",
             "confidence": 0.95,
             "box": [[19, 169], [456, 172], [456, 206], [19, 203]],
         },
         {"text": "ただのテキスト", "confidence": 0.90, "box": [[60, 300], [200, 300], [200, 340], [60, 340]]},
-        {"text": "なの花薬局札幌二十四軒店", "confidence": 0.97, "box": None},
+        {"text": "なの花薬局〇〇〇〇〇〇店", "confidence": 0.97, "box": None},
         {"text": "処方せん", "confidence": 0.90, "box": [[20, 400], [200, 400], [200, 440], [20, 440]]},
     ]
     cands = extract_clinic_candidates(entries)
-    assert [c["name"] for c in cands] == ["しんかメンタルクリニック"]
+    assert [c["name"] for c in cands] == ["しん〇〇〇〇〇クリニック"]
     assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]
 
 
@@ -147,11 +147,11 @@ def test_extract_clinic_candidates_excludes_date_and_amount_lines():
             "box": [[10, 300], [400, 303], [400, 337], [10, 335]],
         },
         {
-            "text": "なの花薬局札幌二十四軒店",
+            "text": "なの花薬局〇〇〇〇〇〇店",
             "confidence": 0.97,
             "box": [[11, 959], [474, 951], [474, 988], [11, 996]],
         },
     ]
     cands = extract_clinic_candidates(entries)
-    assert [c["name"] for c in cands] == ["なの花薬局札幌二十四軒店"]
+    assert [c["name"] for c in cands] == ["なの花薬局〇〇〇〇〇〇店"]
     assert cands[0]["box"] == [[11, 959], [474, 951], [474, 988], [11, 996]]

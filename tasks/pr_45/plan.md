@@ -16,7 +16,7 @@ Issue #42 で追加した Web 管理画面からの coord_basis 手動切替（t
 
 ## 現状（再現した事実）
 
-実データ `data/verify-01.db`（クリニック「なの花薬局札幌二十四軒店」）で確認した挙動:
+実データ `data/verify-01.db`（クリニック「なの花薬局〇〇〇〇〇〇店」）で確認した挙動:
 
 1. 手動切替後、template は `coord_basis='date'`、date box は原点 `[[0,0],[357,4],[357,35],[0,31]]` に収まる。
 2. 実 raw `output_json/IMG_20260929_104357-1_1790647522-raw_data.json` には date 候補が **2 件**

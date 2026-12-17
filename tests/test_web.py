@@ -437,10 +437,10 @@ def _seed_template_clinic(temp_db: Path, name: str = "なの花薬局", with_dat
 
 def test_admin_index_lists_clinic_and_basis(client, temp_db):
     """GET /admin/templates が clinic・coord_basis・date box 学習有無を表示する"""
-    _seed_template_clinic(temp_db, "なの花薬局札幌二十四軒店")
+    _seed_template_clinic(temp_db, "なの花薬局〇〇〇〇〇〇店")
     response = client.get("/admin/templates")
     assert response.status_code == 200
-    assert "なの花薬局札幌二十四軒店" in response.text
+    assert "なの花薬局〇〇〇〇〇〇店" in response.text
     assert "topmost" in response.text
 
 

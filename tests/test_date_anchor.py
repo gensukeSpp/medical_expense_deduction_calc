@@ -120,7 +120,7 @@ class TestResolveDateAnchor:
         entries = [
             {"text": "調剤日：2026/09/02", "box": [[132, 269], [453, 269], [453, 300], [132, 300]]},
             {"text": "発行日：2026/09/02", "box": [[127, 298], [454, 297], [454, 331], [127, 332]]},
-            {"text": "なの花薬局札幌二十四軒店", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
+            {"text": "なの花薬局〇〇〇〇〇〇店", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
             {"text": "3,200", "box": [[638, 710], [700, 710], [700, 748], [638, 748]]},
         ]
         # date 基準テンプレート: date box 原点、name/clinic/amount は date box 左上起点の相対座標
@@ -445,7 +445,7 @@ class TestApplyDateAnchorNormalization:
         from app.coord_normalizer import shift_template_to_date_basis
 
         clinic_id = str(uuid.uuid4())
-        upsert_clinic(temp_db, clinic_id, "なの花薬局札幌二十四軒店")
+        upsert_clinic(temp_db, clinic_id, "なの花薬局〇〇〇〇〇〇店")
         # topmost 基準のテンプレートと raw は同じ座標（topmost 正規化済み相当）。
         # date box 左上 = (132, 269) を anchor として date 基準へシフトすれば、各フィールドが
         # 再正規化後の raw と一致する coherent な geometry を作る。
@@ -480,7 +480,7 @@ class TestApplyDateAnchorNormalization:
         entries = [
             {"text": "調剤日：2026/09/02", "box": [[132, 269], [453, 269], [453, 300], [132, 300]]},
             {"text": "山田太郎 様", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
-            {"text": "なの花薬局札幌二十四軒店", "box": [[109, 979], [616, 975], [616, 1012], [109, 1016]]},
+            {"text": "なの花薬局〇〇〇〇〇〇店", "box": [[109, 979], [616, 975], [616, 1012], [109, 1016]]},
             {"text": "3,200", "box": [[638, 710], [700, 710], [700, 748], [638, 748]]},
         ]
         raw_path.write_text(json.dumps(entries), encoding="utf-8")
@@ -490,14 +490,14 @@ class TestApplyDateAnchorNormalization:
             str(uuid.uuid4()),
             str(raw_path),
             entries,
-            {"clinic": "なの花薬局札幌二十四軒店", "amount": 3200, "date": "2026-09-02"},
+            {"clinic": "なの花薬局〇〇〇〇〇〇店", "amount": 3200, "date": "2026-09-02"},
             clinic_id,
         )
 
         output_dir = tmp_path / "out"
         output_dir.mkdir()
         structured = {
-            "clinic": "なの花薬局札幌二十四軒店",
+            "clinic": "なの花薬局〇〇〇〇〇〇店",
             "amount": None,
             "date": "2026-09-02",
             "name": None,
