@@ -1,6 +1,6 @@
 ---
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-17
 ---
 
 # template_history 補正案の Web 承認 UI / API 仕様（Issue #79）
@@ -30,20 +30,26 @@ GET /  （トップページ全文・index.html）
        └─ index.html: 表示名一覧の直上に #correction-region（corrections.html）を描画
 
 POST /corrections/{file_stem}/approve  （fetch・明示承認）
-  ├─ [guard] controller が処理中/pending → 409（「ロック中」）
+  ├─ [PR80-P2-3] with controller.exclusive_section():  # busy 事前チェック廃止。
+  │     _scan_lock を non-blocking 取得 → スキャン中/設定変更中は WatchBusyError → 409。
+  │     ロック内で busy/pending フラグを再確認（フラグ直接注入への防御）。
+  │     承認中のスキャン周期は _run_scan が non-blocking 取得に失敗してスキップされる。
   ├─ [guard] file_stem 不正（..//\ 含む） → 400
-  ├─ CorrectionApprovalService.approve(file_stem)
+  ├─ CorrectionApprovalService.approve(file_stem) を exclusive_section 保持中のみ実行
   │    ├─ db_path None → 503（CorrectionServiceUnavailable）
   │    ├─ build_for_receipt(file_stem) → 候補なし/不正参照 → 404（ProposalNotFoundError）
-  │    └─ 共有 CorrectionProposalService.approve(proposal, db_path) → True / False→409
-  └─ 再描画した corrections.html 断片を返す（JS が #correction-region を innerHTML 置換）
+  │    └─ 共有 CorrectionProposalService.apply_approval(proposal, db_path) → outcome:
+  │         applied → 200 / not_applied → 409（CorrectionConflictError）/
+  │         db_applied_file_failed → 409（CorrectionPartialApplyError・部分反映を明示）
+  └─ 再描画した corrections.html 断片を返す（JS が #correction-region を innerHTML 置換・ロック外）
 
 POST /corrections/{file_stem}/reject   （fetch・明示拒否）
-  ├─ [guard] 同上（409 / 400）
+  ├─ [guard] file_stem 不正 → 400
+  ├─ [PR80-P2-3] 状態変更のみでも承認と同じ exclusive_section 境界でラップ（busy → 409）
   └─ CorrectionApprovalService.reject(file_stem) … in-memory 拒否記録 → DB 不変 → 更新後断片
 
-GET /corrections  （断片。fetch 再取得・テスト用）
-  └─ corrections.html 断片のみ
+GET /corrections  （断片。fetch 再取得・DB 切替後の再取得 refreshCorrections・テスト用）
+  └─ corrections.html 断片のみ（read-only・ロック対象外）
 ```
 
 構成要素:
@@ -57,7 +63,10 @@ GET /corrections  （断片。fetch 再取得・テスト用）
   断片返却）。`_is_safe_file_stem` でパストラバーサルを弾く。
 - `app/web/templates/corrections.html`（新規）: 補正案カード断片（承認/拒否 fetch の swap 対象）。
 - `app/web/templates/index.html`: 表示名一覧の直上に `#correction-region` + fetch 基 JS
-  （`decideCorrection` + イベント委譲）。トップページは htmx を読まない（`/list` の htmx は触らない）。
+  （`decideCorrection` + イベント委譲）。[PR80-P2-2] `postDbPath` 成功後に `refreshCorrections()`
+  （`fetch('/corrections')` → `#correction-region` の innerHTML 置換）を呼ぶ — DB 切替後の
+  補正カード stale を解消（DB 未選択で開いたページでも DB 選択直後にカードが描画される）。
+  トップページは htmx を読まない（`/list` の htmx は触らない）。
 
 ドメイン例外（route が HTTP へマップ）:
 
@@ -65,8 +74,9 @@ GET /corrections  （断片。fetch 再取得・テスト用）
 |------|------|------|
 | `CorrectionServiceUnavailable` | 503 | DB 未選択 / サービス利用不可 |
 | `ProposalNotFoundError` | 404 | 補正候補なし / 不正なクリニック・履歴参照 / receipt 解決不可 |
-| `CorrectionConflictError` | 409 | 共有 approve が False（テンプレ未学習・非 topmost・structured ファイル書込失敗等。DB 更新済みだがファイル未反映の部分反映リスクを含む） |
-|（ガード）controller busy | 409 | scan 処理中 / 処理待ち（`watch_controller.BUSY_MESSAGE`） |
+| `CorrectionConflictError` | 409 | 共有 apply_approval が not_applied（テンプレ未学習・非 topmost 等のガード拒否。DB 不変） |
+| `CorrectionPartialApplyError` | 409 | [PR80-P2-1] DB は承認済みだが structured ファイル書込失敗（`CorrectionConflictError` のサブクラス → route の 409 マップを継承）。detail に部分反映を明示。再試行はファイル修復のみ（DB 重複なし・Tx 内マーカーガード） |
+|（ガード）controller busy | 409 | [PR80-P2-3] `exclusive_section` の `_scan_lock` non-blocking 取得失敗 or ロック内 busy/pending 再確認失敗（`watch_controller.BUSY_MESSAGE`） |
 |（ガード）file_stem 不正 | 400 | 空・`/`・`\`・`..` を含む |
 
 ## 表示ルール
@@ -106,6 +116,19 @@ GET /corrections  （断片。fetch 再取得・テスト用）
   カードを消す in-memory 記録のみ。
 - **二重承認（Q5=A）**: 承認済み receipt は `build_proposal` が None（差分なし）ため、再度 approve すると
   404（候補なし）。「404 = 既に反映/候補なし」として扱う。
+  [PR80-P2-1] 補足（部分反映経路): DB 反映済み・structured ファイル書込失敗の場合のみ
+  「差分が残って再承認可能」な状態になる。この経路でも DB 層の重複防止ガード
+  （`apply_approved_correction_with_receipt` の Tx 内マーカー照会: 同一
+  (receipt_id, 'template_history_approval') の `template_history` 行があれば DB 更新を
+  再実行せず True）により、再承認は **ファイル修復のみ** を試行し DB の行数（version /
+  template_history / corrections）を増やさない。
+- **承認結果の outcome（PR80-P2-1）**: 共有サービスは `apply_approval() -> str` で
+  「未反映（not_applied）」と「DB 反映済み・ファイル未反映（db_applied_file_failed）」を区別する
+  （`approve() -> bool` は互換ラッパーとして維持・CLI #77 は無変更）。Web 層は
+  db_applied_file_failed を `CorrectionPartialApplyError`（409・detail に部分反映明示）として表示。
+- **部分反映後のカード方針（PR80-P2-1）**: カードは残す（= 修復経路）。`_REJECTED` に入れない・
+  承認ボタンを無効化しない。Tx 内マーカーガードにより再承認しても DB 重複なし（ファイル修復のみ）
+  ことが構造保証されるため。
 
 ## 決定事項（plan.md 相談事項）
 
@@ -114,7 +137,7 @@ GET /corrections  （断片。fetch 再取得・テスト用）
 | Q1 | 表示位置 + トリガー | トップページ（`/`）の「表示名」一覧の上部、「読み込む」連動・一件ずつ（ユーザー修正確定） |
 | Q1b | トリガーのタイミング | A: 処理完了＋reload 後に現れる（非同期 watch 構造上） |
 | Q1c | 探索スコープ | A: 描画時の全保留案（状態なし・restart 安全。month スコープ廃止） |
-| Q2 | 「ロック中」→409 | A: `controller.is_processing or pending_process` → 409 |
+| Q2 | 「ロック中」→409 | A: `controller.is_processing or pending_process` → 409。[PR80-P2-3] 事前チェックを廃止し `exclusive_section()`（busy 確認〜反映完了を `_scan_lock` で直列化・TOCTOU 解消）へ更新 |
 | Q3 | 拒否後のカード挙動 | A: in-memory 拒否記録→非表示（restart で喪失はリスク記載） |
 | Q4 | 承認後の一覧 table 更新 | 実質解消（表示名一覧は name/amount を出さないため可視 stale 無し・カード消滅は断片 swap） |
 | Q5 | 二重承認の扱い | A: 候補なし→404 |
@@ -136,9 +159,24 @@ GET /corrections  （断片。fetch 再取得・テスト用）
   （各 receipt で raw JSON 読込 + DB 参照）ため receipt 数に比例して高コスト。個人利用規模
   （数十〜数百件）では許容。遅くなる場合は in-process キャッシュ（file_stem + structured mtime キー）を
   将来検討。
-- **approve の部分反映**: 共有 `approve` が False の場合「DB は更新済みだが structured ファイル反映失敗」の
-  可能性。Web 層では False を 409（`CorrectionConflictError`）として扱い、stderr/ログに警告を残す
-  （CLI #77 と同じ思想）。
+- **approve の部分反映（PR80-P2-1 で構造対策済み）**: 共有 `apply_approval` が
+  `db_applied_file_failed` の場合「DB は更新済みだが structured ファイル反映失敗」。Web 層では
+  `CorrectionPartialApplyError`（409・detail に部分反映明示）として扱い、カードは残置（修復経路）。
+  再承認は Tx 内マーカーガードによりファイル修復のみ（DB 重複なし）。CLI #77 は bool 互換
+  `approve()` を使うため「possible partial」warn のまま（outcome ベースへの改善は follow-up 候補）。
+- **部分反映の恒久失敗**（権限・ディスク等）: カードは残り続けるが、再試行はファイル修復のみ
+  （DB 重複なし）。恒久的に修復できない場合はユーザーが手動で structured を修正するまで
+  エラーを繰り返す（detail が都度部分反映を明示）。
+- **Web 修正経路（template_feedback）の busy ガード欠如（follow-up 候補）**: Web 修正
+  `PUT /{file_stem}`（templates read-modify-write・version+1）と補填額保存 `PUT /list/items/...`
+  （structured 全ファイル書換）は busy ガードを持たず、承認と同じ「クリニック最新テンプレの
+  read-modify-write」を行うため並行実行で lost-update リスクがある。PR #80 の指摘範囲外。
+  修正候補（exclusive_section への両 route 追加 / file_stem 単位ロックレジストリ / 楽観ロック）は
+  `tasks/pr_80/plan.md` のスコープ外節を参照。別 Issue で対応する。
+- **CLI とのプロセス間競合**: CLI 承認と Web 承認が同一 receipt に並行して到達しても、Tx 内
+  マーカーガードは DB 重複を防ぐ。ただし両者が同時に実行された場合のファイル書換の
+  last-write-wins は SQLite / ファイルロックの範囲（本対応のスコープ外・ユーザー決定:
+  CLI と Web の同時扱いは想定しないため許容）。
 - **拒否記録の restart 喪失**: `_REJECTED` はプロセス内のみ。restart すると拒否済みの補正案が再表示される
   （CLI #77 の `_DECIDED` がプロセス終了で消えるのと同一の挙動）。
 - **補正後値の「正しさ」は保証されない**（#75/#77 と同じ）: 履歴 coords での近傍読取値が誤っていても
@@ -147,12 +185,27 @@ GET /corrections  （断片。fetch 再取得・テスト用）
   `is_loopback_host` ガード）。新たな任意パス入力を持たせない（file_stem は output_dir 内・
   db_path は controller 由来 = 既存制限付き）。
 
-## 検証結果（2026-12-15 実測）
+## 検証結果
+
+### Issue #79（2026-12-15 実測）
 
 - `tests/test_correction_approval_service.py`: 15 passed（読取系 8・reject 2・approve 5）
 - `tests/test_web.py`: 77 passed（既存 67 + 新規 10: ハッピーパス 6 + 失敗経路 4）
 - フル suite: **601 passed / 0 failed**（baseline 576 + 新規 25）
 - loopback / パス制限 3 テスト: 3 passed（既存ガード維持）
+- `black --check`: 変更ファイル all clean（line-length=119）
+
+### PR #80 レビュー対応（2026-12-17 実測）
+
+- `tests/test_correction_proposal_service.py`: 19 passed（既存 17 + 新規 2:
+  重複防止ガード / apply_approval outcome・ファイル修復再試行）
+- `tests/test_correction_approval_service.py`: 18 passed（既存 15 + fake seam 更新 1 +
+  新規 3: 部分反映例外 / not_applied 衝突 / 再承認の DB 重複なし）
+- `tests/test_watch_controller.py`: 52 passed（既存 48 + 新規 4: exclusive_section）
+- `tests/test_web.py`: 83 passed（既存 77 + 新規 6: busy 境界 3・部分反映 route 1・
+  DB 切替断片 2）
+- `tests/test_cli_approval.py`: 26 passed（bool 互換 `approve()` のanchor・無変更）
+- フル suite: **616 passed / 0 failed**（baseline 601 + 新規 15）
 - `black --check`: 変更ファイル all clean（line-length=119）
 
 ## 関連
@@ -161,3 +214,5 @@ GET /corrections  （断片。fetch 再取得・テスト用）
 - CLI 承認仕様: `specs/template-history-cli-approval-spec.md`（#77）
 - 参照判定仕様: `specs/template-history-reference-spec.md`（#64）
 - 実装計画・タスク: `tasks/issue_79/plan.md` / `tasks/issue_79/tasks.md`
+- PR #80 レビュー対応: `.github/reports/pr-80-review.md`（指摘元）/
+  `tasks/pr_80/plan.md` / `tasks/pr_80/tasks.md`（重複防止・exclusive_section・断片再取得の計画）
