@@ -790,13 +790,14 @@ def test_edit_and_compensation_409_when_scan_lock_held_without_flag(correction_e
 
 
 def test_edit_and_list_have_busy_error_ui(correction_env):
-    """[Issue81] 詳細ページ・一覧ページに htmx:responseError ハンドラと #busy-error が埋め込まれる。"""
+    """[Issue81] 詳細ページ・一覧ページに htmx:beforeSwap ハンドラと #busy-error が埋め込まれる。"""
     app = create_app(output_dir=str(correction_env.out_dir), db_path=str(correction_env.db))
     with TestClient(app) as c:
         edit = c.get("/IMG_001_100")
         lst = c.get("/list")
     for page in (edit.text, lst.text):
-        assert "htmx:responseError" in page
+        assert "htmx:beforeSwap" in page
+        assert "shouldSwap = false" in page
         assert 'id="busy-error"' in page
 
 

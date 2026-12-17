@@ -168,9 +168,11 @@
     </style>
     <script>
       // [Issue81] watch 処理中の 409 でフォームを壊さず busy メッセージを表示する
-      document.addEventListener('htmx:responseError', function (evt) {
+      // htmx は既定で 409 を swap しないため、beforeSwap で明示的に swap を抑制する
+      document.addEventListener('htmx:beforeSwap', function (evt) {
         if (evt.detail.xhr.status !== 409) return;
-        evt.preventDefault();
+        evt.detail.shouldSwap = false;
+        evt.detail.isError = false;
         var text = evt.detail.xhr.responseText || '';
         var msg = text;
         try {
