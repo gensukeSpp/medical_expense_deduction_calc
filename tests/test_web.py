@@ -707,6 +707,100 @@ def test_list_detail_edit_keeps_compensation(tmp_path):
         assert saved["compensation"] == 1000
 
 
+def test_compensation_409_when_controller_busy(correction_env, tmp_path):
+    """[Issue81] スキャン中（busy）の補填額保存 PUT → 409 + メッセージ + structured 不変。"""
+    from app.services.watch_controller import WATCH_EDIT_BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    ctl._is_processing = True  # テスト専用注入: scan 処理中を再現
+    app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+    with TestClient(app) as c:
+        resp = c.put("/list/items/IMG_001_100/compensation", data={"compensation": "500"})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == WATCH_EDIT_BUSY_MESSAGE
+    import json as _json
+
+    data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+    assert "compensation" not in data  # 書き込まれていない
+
+
+def test_update_item_409_when_controller_busy(correction_env, tmp_path):
+    """[Issue81] スキャン中（busy）の Web 編集 PUT /{stem} → 409 + メッセージ + structured 不変。"""
+    from app.services.watch_controller import WATCH_EDIT_BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    ctl._is_processing = True  # テスト専用注入: scan 処理中を再現
+    app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+    with TestClient(app) as c:
+        resp = c.put("/IMG_001_100", json={"name": "山田太郎"})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == WATCH_EDIT_BUSY_MESSAGE
+    import json as _json
+
+    data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田"  # 未反映
+
+
+def test_edit_and_compensation_409_when_scan_lock_held_without_flag(correction_env, tmp_path):
+    """[Issue81] ロック保持中（busy フラグ未設定の窓）でも編集・補填が 409
+    （exclusive_section はロック取得自体を busy 判定にする）。"""
+    from app.services.watch_controller import WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    assert ctl._scan_lock.acquire(blocking=False)  # フラグを立てずにロックだけ保持
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            edit = c.put("/IMG_001_100", json={"name": "テスト"})
+            comp = c.put("/list/items/IMG_001_100/compensation", data={"compensation": "999"})
+        assert edit.status_code == 409
+        assert comp.status_code == 409
+    finally:
+        ctl._scan_lock.release()
+
+
+def test_edit_and_list_have_busy_error_ui(correction_env):
+    """[Issue81] 詳細ページ・一覧ページに htmx:beforeSwap ハンドラと #busy-error が埋め込まれる。"""
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=str(correction_env.db))
+    with TestClient(app) as c:
+        edit = c.get("/IMG_001_100")
+        lst = c.get("/list")
+    for page in (edit.text, lst.text):
+        assert "htmx:beforeSwap" in page
+        assert "shouldSwap = false" in page
+        assert 'id="busy-error"' in page
+
+
 # --- Issue #56: Web UI からの watch・設定操作 ---
 
 

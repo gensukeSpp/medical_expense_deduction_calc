@@ -268,6 +268,10 @@ refactor #<issue>: <description>
 - **ファイル安定性チェック**: `is_file_stable()` が 0.5 秒間隔 × 3 回のサイズ比較で書込み完了を判定。
 - **読込不能画像は 1 サイクルで failed/ へ移動し再処理を止める**（`_sync_process` の raw 未生成ガード）。
   詳細は `design-decisions.md`。
+- **Web 書込み経路の直列化 (Issue #81)**: Web 編集 `PUT /{file_stem}` と補填額保存
+  `PUT /list/items/{file_stem}/compensation` を、補正承認・拒否と同じ `_scan_lock`
+  （`exclusive_section`）で直列化。busy → 409（`WATCH_EDIT_BUSY_MESSAGE`）。UI は
+  `htmx:responseError` + `#busy-error` で入力値・一覧を保持したまま表示。詳細は `design-decisions.md`。
 
 詳細は以下を参照:
 - [.hermes/rules/design-decisions.md](./.hermes/rules/design-decisions.md) — 設計判断の要約と相互リンク
