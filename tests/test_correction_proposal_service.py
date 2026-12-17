@@ -453,3 +453,92 @@ def test_duplicate_approval_does_not_duplicate_db_rows(temp_db, tmp_path):
     assert hist2 == hist1  # 履歴行の増加なし
     assert corr2 == corr1  # corrections 行の増加なし
     assert norm2 == norm1  # receipts.normalized_json も不変
+
+
+def test_apply_approval_outcomes_and_file_repair_retry(temp_db, tmp_path, monkeypatch):
+    """apply_approval の outcome 3 状態 + 部分反映後の再試行はファイル修復のみ（PR #80 review [P2]#1）。
+
+    - ハッピーパス: "applied"（DB version+1・ファイル反映済み）
+    - 事前検証失敗（receipt_id 欠落）: "not_applied"（DB 不変）
+    - ファイル書込失敗（stateful 注入: 1 回目だけ False）:
+        "db_applied_file_failed"・DB は更新済み（version+1・履歴/corrections 各 1 行）
+      再試行（2 回目は実関数へ委譲）:
+        "applied"・ファイルが修復される・version/履歴/corrections は増えない
+    """
+    import app.services.correction_proposal_service as svc_mod
+    from app.db import get_db_connection, insert_receipt, upsert_clinic, upsert_template
+    from app.services.correction_proposal_service import (
+        APPROVAL_APPLIED,
+        APPROVAL_DB_APPLIED_FILE_FAILED,
+        APPROVAL_NOT_APPLIED,
+        CorrectionProposalService,
+    )
+
+    def _snapshot(db: Path):
+        with get_db_connection(db) as conn:
+            return (
+                conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()["version"],
+                conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"],
+                conn.execute("SELECT COUNT(*) AS c FROM corrections").fetchone()["c"],
+            )
+
+    history = {"version": 2, "coords_corrections": {"name": _box(100, 110)}}
+    svc = CorrectionProposalService(
+        df_check=lambda *a, **k: history,
+        db_clinic_lookup=lambda db, name: "c1",
+        db_load_basis=lambda db, clinic: "topmost",
+    )
+    entry = _entry("山田太郎", 100, 110)
+
+    # セットアップ: clinic + template(topmost, version 1) + receipt
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(temp_db, "R1", "/x/R1.jpg", None, {"name": ""})
+
+    # ── not_applied: receipt_id 欠落 → 事前検証失敗・DB 不変 ──
+    proposal = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, temp_db)
+    assert proposal is not None
+    structured_path = tmp_path / "R1-structured_data.json"
+    structured_path.write_text(json.dumps({"name": ""}, ensure_ascii=False), encoding="utf-8")
+    proposal["structured_data_path"] = str(structured_path)
+    # receipt_id 未設定 → not_applied（DB は何も変わらない）
+    assert svc.apply_approval(proposal, temp_db) == APPROVAL_NOT_APPLIED
+    assert _snapshot(temp_db) == (1, 0, 0)
+
+    # ── applied: ハッピーパス ──
+    proposal["receipt_id"] = "R1"
+    assert svc.apply_approval(proposal, temp_db) == APPROVAL_APPLIED
+    assert _snapshot(temp_db) == (2, 1, 1)
+    assert json.loads(structured_path.read_text(encoding="utf-8"))["name"] == "山田太郎"
+
+    # ── db_applied_file_failed → 再試行はファイル修復のみ（DB 重複なし） ──
+    db2 = tmp_path / "db2.sqlite3"
+    run_migrations(db2, SCHEMA_PATH)
+    upsert_clinic(db2, "c1", "X")
+    upsert_template(db2, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(db2, "R1", "/x/R1.jpg", None, {"name": ""})
+    proposal2 = svc.build_proposal([entry], {"name": "", "clinic": "X", "amount": 3800}, db2)
+    assert proposal2 is not None
+    proposal2["receipt_id"] = "R1"
+    structured2 = tmp_path / "R2-structured_data.json"
+    structured2.write_text(json.dumps({"name": ""}, ensure_ascii=False), encoding="utf-8")
+    proposal2["structured_data_path"] = str(structured2)
+
+    # stateful fake: 1 回目のみファイル書込失敗を再現（2 回目は実関数へ委譲）
+    real_apply = svc_mod._apply_structured_file
+    state = {"calls": 0}
+
+    def flaky(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return False
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(svc_mod, "_apply_structured_file", flaky)
+    assert svc.apply_approval(proposal2, db2) == APPROVAL_DB_APPLIED_FILE_FAILED
+    # DB は更新済み（部分反映: DB 反映済み・ファイル未反映）
+    assert _snapshot(db2) == (2, 1, 1)
+    # 再試行（注入は stateful: 2 回目は実関数）→ ファイル修復のみ・DB 行数は増えない
+    assert svc.apply_approval(proposal2, db2) == APPROVAL_APPLIED
+    assert _snapshot(db2) == (2, 1, 1)
+    assert json.loads(structured2.read_text(encoding="utf-8"))["name"] == "山田太郎"

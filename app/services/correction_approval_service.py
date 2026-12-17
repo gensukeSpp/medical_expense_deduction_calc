@@ -46,6 +46,15 @@ class CorrectionConflictError(RuntimeError):
     """承認時の反映失敗（テンプレ未学習・非 topmost・ファイル書込失敗等）（→ HTTP 409）。"""
 
 
+class CorrectionPartialApplyError(CorrectionConflictError):
+    """DB は承認済みだが structured ファイル書込失敗（→ HTTP 409・detail で部分反映を明示）。
+
+    [PR80-P2-1] 再承認しても DB を重複させない（Tx 内マーカーガード）。
+    再試行は structured ファイル修復のみを試行する。
+    CorrectionConflictError のサブクラスのため、route の既存 409 マップがそのまま効く。
+    """
+
+
 class CorrectionApprovalService:
     """Web 補正承認オーケストレーター。計算・反映は共有サービス（#75）に委譲する。"""
 
@@ -154,18 +163,23 @@ class CorrectionApprovalService:
         return proposals
 
     def approve(self, file_stem: str) -> bool:
-        """明示承認: proposal を再構築してから共有 approve（#75）で反映する。
+        """明示承認: proposal を再構築してから共有 apply_approval（#75）で反映する。
 
         反映対象（templates.coords_corrections + 履歴スナップショット + 受信レシートの
         structured data）は共有サービス側で単一トランザクション。process_input_json は
         再実行しない（receipt 二重登録禁止・#75 契約）。
 
+        [PR80-P2-1] 共有サービスの outcome で「未反映」と「DB 反映済み・ファイル未反映」を
+        区別する。部分反映（CorrectionPartialApplyError）後の再承認は DB を重複させない
+        （Tx 内マーカーガード）ため、カードは残置して修復経路とする。
+
         Raises:
             CorrectionServiceUnavailable: db_path 未設定（→ route は 503）。
             ProposalNotFoundError: 補正候補なし / 不正参照（→ route は 404）。
-            CorrectionConflictError: 共有 approve が False（テンプレ未学習・非 topmost・
-                structured ファイル書込失敗等。DB 更新済みだがファイル未反映の
-                部分反映リスクを含む。→ route は 409）。
+            CorrectionConflictError: 共有 apply_approval が not_applied（テンプレ未学習・
+                非 topmost 等のガード拒否。DB 不変。→ route は 409）。
+            CorrectionPartialApplyError: DB は更新済みだが structured ファイル書込失敗
+                （→ route は 409・detail に部分反映を明示）。
 
         Returns:
             True（反映成功）。False は返さず例外で通知する（route が HTTP エラーにマップするため）。
@@ -175,16 +189,24 @@ class CorrectionApprovalService:
         proposal = self.build_for_receipt(file_stem)
         if proposal is None:
             raise ProposalNotFoundError(f"補正候補がありません: {file_stem}")
+        from app.services.correction_proposal_service import (
+            APPROVAL_APPLIED,
+            APPROVAL_DB_APPLIED_FILE_FAILED,
+        )
+
         try:
-            applied = self._proposal().approve(proposal, self.db_path)
+            outcome = self._proposal().apply_approval(proposal, self.db_path)
         except ValueError as exc:
             # 共有 Tx 内の ValueError（receipt 行不在など）は全体ロールバック済み。
             raise CorrectionConflictError(f"補正の反映に失敗しました: {exc}") from exc
-        if not applied:
-            raise CorrectionConflictError(
-                "補正の反映に失敗しました（テンプレ未学習 / 非 topmost / structured ファイル書込失敗）"
+        if outcome == APPROVAL_APPLIED:
+            return True
+        if outcome == APPROVAL_DB_APPLIED_FILE_FAILED:
+            raise CorrectionPartialApplyError(
+                "DB は更新済みですが structured ファイルの書き込みに失敗しました"
+                "（再試行はファイル修復のみを行います。DB の重複反映はありません）"
             )
-        return True
+        raise CorrectionConflictError("補正の反映に失敗しました（テンプレ未学習 / 非 topmost 等）")
 
     def reject(self, file_stem: str) -> None:
         """明示拒否: 共有 approve を呼ばない（DB 不変）。in-memory 記録でカードを非表示（Q3=A）。"""

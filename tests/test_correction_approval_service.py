@@ -280,13 +280,17 @@ def test_approve_raises_unavailable_when_no_db(proposal_env):
 
 
 def test_approve_raises_conflict_when_shared_approve_fails(proposal_env):
-    """共有 approve が False → CorrectionConflictError（route は 409 へマップ）。fake 注入で DI seams も検証。"""
+    """共有 apply_approval が not_applied → CorrectionConflictError（route は 409 へマップ）。
+
+    fake 注入で DI seams も検証する（PR #80 以降の seam 契約は apply_approval の outcome）。
+    """
     from unittest.mock import MagicMock
 
     from app.services.correction_approval_service import (
         CorrectionApprovalService,
         CorrectionConflictError,
     )
+    from app.services.correction_proposal_service import APPROVAL_NOT_APPLIED
 
     fake = MagicMock()
     fake.build_proposal.return_value = {
@@ -296,8 +300,113 @@ def test_approve_raises_conflict_when_shared_approve_fails(proposal_env):
         "corrections": {"name": {"before": "山田", "after": "山田太郎"}},
         "approved_coords": {"name": _box(100, 110)},
     }
-    fake.approve.return_value = False
+    fake.apply_approval.return_value = APPROVAL_NOT_APPLIED
     svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db, proposal_service=fake)
     with pytest.raises(CorrectionConflictError):
         svc.approve(proposal_env.file_stem)
-    fake.approve.assert_called_once()
+    fake.apply_approval.assert_called_once()
+
+
+def test_approve_raises_partial_error_when_file_write_fails(proposal_env, monkeypatch):
+    """DB 反映済み・ファイル書込失敗 → CorrectionPartialApplyError（route は 409・detail に部分反映明示）。"""
+    import app.services.correction_proposal_service as svc_mod
+    from app.db import get_db_connection
+    from app.services.correction_approval_service import (
+        CorrectionApprovalService,
+        CorrectionPartialApplyError,
+    )
+
+    monkeypatch.setattr(svc_mod, "_apply_structured_file", lambda *a, **k: False)
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db)
+    with pytest.raises(CorrectionPartialApplyError) as ei:
+        svc.approve(proposal_env.file_stem)
+    # detail に部分反映（DB 更新済み・ファイル未反映）を明示する
+    assert "DB は更新済み" in str(ei.value)
+    # DB は更新済み（template version == 2）
+    with get_db_connection(proposal_env.db) as conn:
+        t = conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()
+    assert t["version"] == 2
+    # structured ファイルは未修復（旧値のまま）
+    data = json.loads(proposal_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田"
+
+
+def test_approve_conflict_when_not_applied(proposal_env):
+    """not_applied（ガード拒否）→ 従来どおり CorrectionConflictError（部分反映例外ではない）。"""
+    from unittest.mock import MagicMock
+
+    from app.services.correction_approval_service import (
+        CorrectionApprovalService,
+        CorrectionConflictError,
+        CorrectionPartialApplyError,
+    )
+    from app.services.correction_proposal_service import APPROVAL_NOT_APPLIED
+
+    fake = MagicMock()
+    fake.build_proposal.return_value = {
+        "clinic": "あおばクリニック",
+        "clinic_id": "c1",
+        "history": {},
+        "corrections": {"name": {"before": "山田", "after": "山田太郎"}},
+        "approved_coords": {"name": _box(100, 110)},
+    }
+    fake.apply_approval.return_value = APPROVAL_NOT_APPLIED
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db, proposal_service=fake)
+    with pytest.raises(CorrectionConflictError) as ei:
+        svc.approve(proposal_env.file_stem)
+    # 部分反映例外ではない（厳密に CorrectionConflictError）
+    assert type(ei.value) is CorrectionConflictError
+    assert not isinstance(ei.value, CorrectionPartialApplyError)
+
+
+def test_reapproval_after_partial_does_not_duplicate_db(proposal_env, monkeypatch):
+    """部分反映後の再承認は DB 重複なし（T1 ガード）+ 修復成功時は True。"""
+    import app.services.correction_proposal_service as svc_mod
+    from app.db import get_db_connection
+    from app.services.correction_approval_service import (
+        CorrectionApprovalService,
+        CorrectionPartialApplyError,
+    )
+
+    # stateful fake: 1 回目だけファイル書込失敗（2 回目は実関数へ委譲 = 修復成功条件）
+    real_apply = svc_mod._apply_structured_file
+    state = {"calls": 0}
+
+    def flaky(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return False
+        return real_apply(*args, **kwargs)
+
+    # 実世界の形状: template coords は学習済み（正しい値の位置を指す）。
+    # 承認スナップショットには承認前の template coords が入るため、これを正しい値の
+    # box にしておくことで「再承認時の proposal 再構築で差分が残る」経路を再現する
+    # （fixture 既定の box(900,910) は OCR エントリから離れており差分が再構築できない）。
+    from app.db import upsert_template
+
+    upsert_template(proposal_env.db, "t1", "c1", 1, dict(proposal_env.hist_coords), coord_basis="topmost")
+
+    monkeypatch.setattr(svc_mod, "_apply_structured_file", flaky)
+    svc = CorrectionApprovalService(proposal_env.out_dir, proposal_env.db)
+    with pytest.raises(CorrectionPartialApplyError):
+        svc.approve(proposal_env.file_stem)
+
+    def _snapshot():
+        with get_db_connection(proposal_env.db) as conn:
+            return (
+                conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()["version"],
+                conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"],
+                conn.execute("SELECT COUNT(*) AS c FROM corrections").fetchone()["c"],
+            )
+
+    v1, hist1, corr1 = _snapshot()
+    # h1 + 承認スナップショット / corrections は name・amount 各 1 行
+    assert (v1, hist1, corr1) == (2, 2, 2)
+    # 2 回目: 注入は stateful（2 回目は実関数）→ 承認成功・DB は重複しない
+    assert svc.approve(proposal_env.file_stem) is True
+    v2, hist2, corr2 = _snapshot()
+    assert (v2, hist2, corr2) == (v1, hist1, corr1)  # version / 履歴 / corrections とも不変
+    # structured ファイルは修復済み
+    data = json.loads(proposal_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田太郎"
+    assert data["amount"] == 3800

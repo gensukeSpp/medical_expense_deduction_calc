@@ -26,6 +26,11 @@ DiffCheck = Callable[..., Optional[Mapping[str, Any]]]
 BasisLoader = Callable[[Any, str], Optional[str]]
 ClinicLookup = Callable[[Any, str], Optional[str]]
 
+# [PR80-P2-1] 承認反映の outcome（apply_approval の戻り値。bool の二重意味を解体する）
+APPROVAL_APPLIED = "applied"  # DB + structured ファイルとも反映済み
+APPROVAL_NOT_APPLIED = "not_applied"  # 事前検証失敗・ガード拒否（DB 不変）
+APPROVAL_DB_APPLIED_FILE_FAILED = "db_applied_file_failed"  # DB 承認済み・structured ファイル書込失敗
+
 
 class CorrectionProposalService:
     """補正計算・承認判定・DB 反映の共通サービス。"""
@@ -183,19 +188,24 @@ class CorrectionProposalService:
         }
 
     # ── 3. 承認反映 ────────────────────────────────
-    def approve(self, proposal: Optional[Mapping[str, Any]], db_path: Any) -> bool:
-        """承認済み proposal を DB へ原子的に反映し、structured data を更新する。
+    def apply_approval(self, proposal: Optional[Mapping[str, Any]], db_path: Any) -> str:
+        """承認済み proposal を DB へ原子的に反映し、structured data を更新する（outcome 付き）。
 
         反映対象は ①templates.coords_corrections（+ 履歴スナップショット）と
         ②承認した受信レシートの structured data（diff フィールドの補正後値）の両方。
         ① と ② は単一トランザクション（apply_approved_correction_with_receipt）で適用し、
         **部分反映を防ぐ**（PR #76 レビュー [高-3]。templates 更新が受けられなければ
         structured も更新されない）。③structured_data.json ファイル反映は DB 外のため
-        別ステップとし、**失敗時は False を返す**（DB は更新済みであることを呼び出し側へ示す）。
+        別ステップとし、失敗を outcome で区別する（PR #80 review [P2]#1）。
         process_input_json は再実行しない（receipt 二重登録禁止）。
 
         proposal に receipt_id / structured_data_path が無い、または receipt 行・
-        structured ファイルが存在しない場合は何も反映しない（False）。
+        structured ファイルが存在しない場合は何も反映しない（APPROVAL_NOT_APPLIED）。
+
+        Tx が True を返す場合は「DB 承認済み」を意味する。PR #80 の重複防止ガード
+        （apply_approved_correction_with_receipt 内の Tx 内マーカー照会）により、
+        部分反映後の再試行でも「既に承認済み」ケースは DB を再実行せず True になる
+        （= ファイル修復のみ試行され、DB 行数は増えない）。
 
         Args:
             proposal: build_proposal の戻り値（UI 層が receipt_id と
@@ -203,31 +213,34 @@ class CorrectionProposalService:
             db_path: SQLite パス。
 
         Returns:
-            反映成功なら True。proposal 無効・対象欠落・ガード拒否・ファイル反映失敗なら False。
+            APPROVAL_APPLIED: DB + structured ファイルとも反映済み。
+            APPROVAL_NOT_APPLIED: proposal 無効・対象欠落・ガード拒否（DB 不変）。
+            APPROVAL_DB_APPLIED_FILE_FAILED: DB は承認済みだが structured ファイル書込失敗
+                （再試行はファイル修復のみ。DB の重複反映なし）。
         """
         if not proposal:
-            return False
+            return APPROVAL_NOT_APPLIED
         clinic_id = proposal.get("clinic_id")
         approved_coords = proposal.get("approved_coords")
         corrections = proposal.get("corrections") or {}
         receipt_id = proposal.get("receipt_id")
         structured_path = proposal.get("structured_data_path")
         if not clinic_id or not approved_coords:
-            return False
+            return APPROVAL_NOT_APPLIED
         # 承認対象の受信レシート（反映対象②）が特定できなければ no-op。
         if not receipt_id or not structured_path:
             self._log("[correction_proposal] approve skipped: receipt_id / structured_data_path missing")
-            return False
+            return APPROVAL_NOT_APPLIED
 
         from app.db import apply_approved_correction_with_receipt, get_receipt
 
         # 事前検証: receipt 行と structured ファイルの存在（部分反映を避ける）。
         if get_receipt(db_path, str(receipt_id)) is None:
             self._log(f"[correction_proposal] approve skipped: receipt not found: {receipt_id}")
-            return False
+            return APPROVAL_NOT_APPLIED
         if not Path(structured_path).is_file():
             self._log(f"[correction_proposal] approve skipped: structured file missing: {structured_path}")
-            return False
+            return APPROVAL_NOT_APPLIED
 
         # ①templates 更新 + ②receipts 更新 を単一トランザクションで適用。
         # ② 適用時のエラーは同一 Tx により ① も巻き戻る（apply_approved_correction_with_receipt が
@@ -243,14 +256,23 @@ class CorrectionProposalService:
         )
         if not applied:
             # テンプレ未学習 / 非 topmost → 反映しない（structured data も更新しない）。
-            return False
+            return APPROVAL_NOT_APPLIED
 
-        # ③ structured_data.json ファイル反映（DB 外・別ステップ）。失敗は戻り値で区別する。
+        # ③ structured_data.json ファイル反映（DB 外・別ステップ）。失敗を outcome で区別する。
         if not _apply_structured_file(structured_path, corrections):
-            # DB（templates / receipts）は既に commit 済み。部分反映のリスクを戻り値 False で示す。
+            # DB（templates / receipts）は既に commit 済み。部分反映を outcome で明示する。
             self._log(f"[correction_proposal] approve: DB updated but structured file failed: {structured_path}")
-            return False
-        return True
+            return APPROVAL_DB_APPLIED_FILE_FAILED
+        return APPROVAL_APPLIED
+
+    def approve(self, proposal: Optional[Mapping[str, Any]], db_path: Any) -> bool:
+        """承認反映の bool 互換ラッパー（CLI #77 等）。詳細は apply_approval の outcome 参照。
+
+        Returns:
+            反映成功（APPROVAL_APPLIED）なら True。それ以外は False。
+            「未反映」と「DB 反映済み・ファイル未反映」の区別は apply_approval を使う。
+        """
+        return self.apply_approval(proposal, db_path) == APPROVAL_APPLIED
 
 
 def _apply_structured_file(structured_path: Any, corrections: Mapping[str, Mapping[str, Any]]) -> bool:
