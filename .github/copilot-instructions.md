@@ -116,6 +116,11 @@ the existing database update path instead.
 
 ## Key conventions
 
+- For change-sensitive behavior, use the repository documentation in this precedence:
+  `.hermes/rules/<topic>.md` for canonical operational rules, `specs/<feature>-spec.md` or
+  `tasks/<issue>/` for issue-specific compatibility, then `README.md`/`AGENTS.md` for the broad overview.
+  Do not infer behavior only from a single implementation file when a matching rule or spec exists.
+
 - Prefer the service/repository boundary already in `app/services/` and `app/db.py` instead of embedding DB logic in the web UI or parser layer.
 - Keep CLI behavior centralized in `app/args.py`; when adding options, follow the existing `--watch`, `--input-json`, `--serve`, and `--db-path` patterns.
 - Route Web-only mutations through `WatchController`; its non-blocking `_scan_lock` serializes scan state with folder, database,
