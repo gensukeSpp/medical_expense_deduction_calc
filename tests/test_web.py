@@ -1316,3 +1316,403 @@ def test_config_db_create_path_rejects_existing_db(tmp_path):
         assert st["has_db"] is False
     # 既存ファイルの内容は変わらない
     assert existing.read_bytes() == before
+
+
+# --- Issue #79: template_history 補正案の Web 承認 UI / API ---
+
+
+def _correction_box(y0: int, y1: int) -> list:
+    return [[0, y0], [100, y0], [100, y1], [0, y1]]
+
+
+@pytest.fixture
+def correction_env(tmp_path: Path):
+    """補正候補が作られるフルセット（tests/test_correction_approval_service.py と同じ形状）。"""
+    import json as _json
+    from types import SimpleNamespace
+
+    from app.db import insert_receipt, insert_template_history, upsert_clinic, upsert_template
+
+    db = tmp_path / "corr_db.sqlite3"
+    run_migrations(db, SCHEMA_PATH)
+    out_dir = tmp_path / "output_json"
+    out_dir.mkdir()
+
+    upsert_clinic(db, "c1", "あおばクリニック")
+    hist_coords = {"name": _correction_box(100, 110), "amount": _correction_box(15, 25)}
+    upsert_template(db, "t1", "c1", 1, {"name": _correction_box(900, 910)}, coord_basis="topmost")
+    insert_template_history(db, "h1", "t1", "c1", 1, hist_coords, _json.dumps(["name", "amount"]))
+
+    raw_path = out_dir / "IMG_001_100-raw_data.json"
+    structured_path = out_dir / "IMG_001_100-structured_data.json"
+    entries = [
+        {"text": "山田太郎", "confidence": 0.9, "box": _correction_box(100, 110)},
+        {"text": "-様", "confidence": 0.9, "box": _correction_box(500, 510)},
+        {"text": "3,800円", "confidence": 0.9, "box": _correction_box(15, 25)},
+    ]
+    structured = {"name": "山田", "clinic": "あおばクリニック", "amount": 3500, "date": "2026-01-15"}
+    write_json_atomic(raw_path, entries)
+    write_json_atomic(structured_path, structured)
+    insert_receipt(db, "R1", str(raw_path), None, dict(structured))
+    return SimpleNamespace(
+        db=db,
+        out_dir=out_dir,
+        file_stem="IMG_001_100",
+        structured_path=structured_path,
+        hist_coords=hist_coords,
+    )
+
+
+@pytest.fixture
+def correction_client(correction_env):
+    """補正候補環境込みの TestClient。in-memory 拒否記録（Q3=A）を分離する。"""
+    from app.services.correction_approval_service import reset_rejections
+
+    reset_rejections()
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=str(correction_env.db))
+    with TestClient(app) as c:
+        yield c
+    reset_rejections()
+
+
+def _template_version(db: Path) -> int:
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_index_page_shows_correction_card(correction_client):
+    """受け入れ条件: トップページの表示名一覧の上部で差分フィールドと補正前後を確認できる + 明示的な承認/拒否ボタン。"""
+    resp = correction_client.get("/")
+    assert resp.status_code == 200
+    assert "あおばクリニック" in resp.text
+    assert "name: 山田 → 山田太郎" in resp.text
+    assert "amount: 3500 → 3800" in resp.text
+    # 明示的な承認・拒否ボタンが存在する（fetch 基: data-file-stem + イベント委譲。form ではない）
+    assert "correction-approve" in resp.text
+    assert 'data-file-stem="IMG_001_100"' in resp.text
+    assert "correction-reject" in resp.text
+    # 補正セクションは表示名一覧の直上
+    assert '<div id="correction-region">' in resp.text
+    assert "表示名" in resp.text
+
+
+def test_index_no_card_when_no_proposal(client):
+    """受け入れ条件: 候補なし（raw/receipt 無し）→ 承認カードが表示されない。"""
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "補正候補はありません" in resp.text
+    assert "correction-card" not in resp.text
+
+
+def test_render_does_not_approve(correction_client, correction_env):
+    """受け入れ条件: 表示・fetch 再描画だけでは承認済みにならない（GET は DB 不変）。"""
+    assert correction_client.get("/").status_code == 200
+    assert _template_version(correction_env.db) == 1
+
+
+def test_get_corrections_fragment(correction_client):
+    """GET /corrections は断片のみを返す。"""
+    resp = correction_client.get("/corrections")
+    assert resp.status_code == 200
+    assert "<html" not in resp.text.lower()
+    assert "name: 山田 → 山田太郎" in resp.text
+
+
+def test_approve_endpoint_updates_and_returns_fragment(correction_client, correction_env):
+    """明示承認 POST → 共有反映 + 補正セクション断片（承認カード消滅）。"""
+    resp = correction_client.post("/corrections/IMG_001_100/approve")
+    assert resp.status_code == 200
+    assert "<html" not in resp.text.lower()
+    assert "correction-card" not in resp.text
+    assert "補正候補はありません" in resp.text
+    assert _template_version(correction_env.db) == 2
+    import json as _json
+
+    data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田太郎"
+    assert data["amount"] == 3800
+    # 「同じ画像に同じ判断を二度要求しない」: 承認後の後続 GET / でもカードが出ない（build_proposal 差分なし）
+    resp2 = correction_client.get("/")
+    assert resp2.status_code == 200
+    assert "correction-card" not in resp2.text
+
+
+def test_reject_endpoint_leaves_db_unchanged(correction_client, correction_env):
+    """明示拒否 → DB / structured data 不変 + カード非表示（Q3=A）。"""
+    resp = correction_client.post("/corrections/IMG_001_100/reject")
+    assert resp.status_code == 200
+    assert "<html" not in resp.text.lower()
+    assert "補正候補はありません" in resp.text
+    assert _template_version(correction_env.db) == 1
+    conn = sqlite3.connect(str(correction_env.db))
+    try:
+        hist = conn.execute("SELECT COUNT(*) FROM template_history").fetchone()[0]
+        norm = conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()[0]
+    finally:
+        conn.close()
+    assert hist == 1
+    import json as _json
+
+    assert _json.loads(norm)["name"] == "山田"
+    data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+    assert data["name"] == "山田"
+    # 「同じ画像に同じ判断を二度要求しない」（CLI #77 原則）: 拒否後の後続 GET / でもカードが出ない
+    resp2 = correction_client.get("/")
+    assert resp2.status_code == 200
+    assert "correction-card" not in resp2.text
+    assert "補正候補はありません" in resp2.text
+
+
+def test_approve_404_when_no_proposal(correction_client):
+    """不正な receipt / 候補なし → 404 + サービス由来 detail（ルーティング 404 と区別できる）。"""
+    resp = correction_client.post("/corrections/NO_SUCH_STEM/approve")
+    assert resp.status_code == 404
+    assert "補正候補がありません" in resp.json()["detail"]
+
+
+def test_approve_503_when_db_not_selected(correction_env):
+    """DB 未選択 → 503（サービス利用不可）。"""
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=None)
+    with TestClient(app) as c:
+        resp = c.post("/corrections/IMG_001_100/approve")
+    assert resp.status_code == 503
+
+
+def test_correction_endpoints_409_when_controller_busy(correction_env):
+    """Q2=A: ロック中（scan 処理中）→ 承認・拒否とも 409（既存 WatchBusyError→409 踏襲）+ DB 不変。"""
+    from app.services.watch_controller import WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    ctl._is_processing = True  # テスト専用注入: scan 処理中を再現
+    app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+    with TestClient(app) as c:
+        approve = c.post("/corrections/IMG_001_100/approve")
+        reject = c.post("/corrections/IMG_001_100/reject")
+    assert approve.status_code == 409
+    assert reject.status_code == 409
+    assert _template_version(correction_env.db) == 1
+
+
+def test_correction_file_stem_guard():
+    """パストラバーサル防止: 区切り / `..` を含む file_stem は route が 400 で拒否する。"""
+    from app.web.server import _is_safe_file_stem
+
+    assert _is_safe_file_stem("IMG_001_100") is True
+    assert _is_safe_file_stem("../etc") is False
+    assert _is_safe_file_stem("a/b") is False
+    assert _is_safe_file_stem("a\\b") is False
+    assert _is_safe_file_stem("") is False
+
+
+# --- PR #80: busy 境界の直列化（exclusive_section）と部分反映の route 表示 ---
+
+
+def test_approve_409_while_scan_running(correction_env):
+    """スキャン実行中に承認要求 → 409（exclusive_section による競合時保証）+ DB 不変。"""
+    import threading
+
+    from app.services.watch_controller import BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_scan(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=10)
+
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=slow_scan,
+        ocr_factory=lambda: object(),
+    )
+    ctl.start_watch()
+    assert entered.wait(timeout=5), "scan が開始されない"
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            resp = c.post("/corrections/IMG_001_100/approve")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == BUSY_MESSAGE
+        assert _template_version(correction_env.db) == 1
+    finally:
+        release.set()
+        ctl.stop_watch()
+
+
+def test_approve_partial_file_failure_409_and_retry_no_duplicate(correction_env, monkeypatch):
+    """部分反映 → 409（detail に部分反映明示）→ 修復成功条件で再 POST → DB 重複なし + ファイル修復。"""
+    import json as _json
+
+    import app.services.correction_proposal_service as svc_mod
+    from app.db import upsert_template
+
+    # 実世界の形状: template coords は学習済み（正しい値の位置を指す）。
+    # 部分反映後の再承認でも proposal 再構築の差分が残る経路を再現する。
+    upsert_template(correction_env.db, "t1", "c1", 1, dict(correction_env.hist_coords), coord_basis="topmost")
+
+    # stateful fake: 1 回目のみファイル書込失敗（2 回目は実関数 = 修復成功条件）
+    real_apply = svc_mod._apply_structured_file
+    state = {"calls": 0}
+
+    def flaky(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return False
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(svc_mod, "_apply_structured_file", flaky)
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=str(correction_env.db))
+    with TestClient(app) as c:
+        # 1st POST → 409・detail に部分反映明示・template version == 2
+        r1 = c.post("/corrections/IMG_001_100/approve")
+        assert r1.status_code == 409
+        assert "DB は更新済み" in r1.json()["detail"]
+        assert _template_version(correction_env.db) == 2
+        conn = sqlite3.connect(str(correction_env.db))
+        try:
+            hist = conn.execute("SELECT COUNT(*) FROM template_history").fetchone()[0]
+            corr = conn.execute("SELECT COUNT(*) FROM corrections").fetchone()[0]
+        finally:
+            conn.close()
+        assert (hist, corr) == (2, 2)  # h1 + 承認 1 / name・amount 各 1
+        # 2nd POST（修復成功条件）→ 200・断片にカードなし・DB 重複なし + ファイル修復
+        r2 = c.post("/corrections/IMG_001_100/approve")
+        assert r2.status_code == 200
+        assert "correction-card" not in r2.text
+        assert "補正候補はありません" in r2.text
+        assert _template_version(correction_env.db) == 2
+        conn = sqlite3.connect(str(correction_env.db))
+        try:
+            hist2 = conn.execute("SELECT COUNT(*) FROM template_history").fetchone()[0]
+            corr2 = conn.execute("SELECT COUNT(*) FROM corrections").fetchone()[0]
+        finally:
+            conn.close()
+        assert (hist2, corr2) == (2, 2)  # 行数は不変（DB 重複なし）
+        data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+        assert data["name"] == "山田太郎"  # ファイル修復済み
+        assert data["amount"] == 3800
+
+
+def test_approve_409_when_scan_lock_held_without_flag(correction_env):
+    """[PR80-P2-3] ロック保持中だが busy フラグ未設定の窓（スキャン開始〜フラグ設定間など）でも 409。
+
+    旧 route の事前チェック（is_processing / pending を見る）はこの窓を素通りし、
+    承認がスキャンと並行して走っていた（TOCTOU）。exclusive_section はロック取得
+    自体を busy 判定にするため、この窓でも承認を拒否する。
+    """
+    from app.services.watch_controller import BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    # フラグを立てずにロックだけ保持する（busy 判定窓の再現）
+    assert ctl._scan_lock.acquire(blocking=False)
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            resp = c.post("/corrections/IMG_001_100/approve")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == BUSY_MESSAGE
+        assert _template_version(correction_env.db) == 1  # DB 不変
+    finally:
+        ctl._scan_lock.release()
+
+
+def test_reject_uses_exclusive_boundary(correction_env):
+    """拒否も exclusive_section 境界で実行される（pending 時 409）。"""
+    from app.services.watch_controller import BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    ctl.copy_image("IMG_001.jpg", b"fake-jpeg-bytes")  # pending 状態を作る
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            resp = c.post("/corrections/IMG_001_100/reject")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == BUSY_MESSAGE
+        assert _template_version(correction_env.db) == 1
+    finally:
+        ctl._reset_pending()
+
+
+# --- PR #80: DB 切替後の補正断片再取得（[P2]#2） ---
+
+
+def test_corrections_fragment_after_db_switch(correction_env):
+    """DB 未選択で開いた状態 → POST /config db_path → GET /corrections にカードが出る。
+
+    postDbPath の JS fetch（refreshCorrections）が依存するサーバ側の裏付け検証。
+    JS 自体の配線は test_index_post_db_path_refreshes_corrections（regex）で固定する。
+    """
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=None)
+    with TestClient(app) as c:
+        # DB 未選択: カードなし
+        resp0 = c.get("/corrections")
+        assert resp0.status_code == 200
+        assert "correction-card" not in resp0.text
+        # DB 切替: POST /config db_path
+        r = c.post("/config", data={"db_path": str(correction_env.db)}, follow_redirects=False)
+        assert r.status_code == 303
+        # 再取得（GET /corrections）→ 新 DB のカードが描画される
+        resp = c.get("/corrections")
+        assert resp.status_code == 200
+        assert "name: 山田 → 山田太郎" in resp.text
+        assert "correction-card" in resp.text
+
+
+def test_index_post_db_path_refreshes_corrections():
+    """index.html の regex 検証: refreshCorrections 定義 + postDbPath からの呼出 + fetch('/corrections')。
+
+    Jinja の改行で空白一致が壊れるため既存の HTML/JS regex 規約に従う。
+    """
+    html_path = Path(__file__).resolve().parent.parent / "app" / "web" / "templates" / "index.html"
+    html = html_path.read_text(encoding="utf-8")
+    # refreshCorrections 関数定義（fetch('/corrections') + #correction-region の innerHTML 置換）
+    m = re.search(r"async function refreshCorrections\(\)\s*\{(?P<body>.*?)\n        \}", html, re.DOTALL)
+    assert m is not None, "refreshCorrections の定義が見つからない"
+    body = m.group("body")
+    assert "fetch('/corrections')" in body
+    assert "correction-region" in body
+    assert "innerHTML" in body
+    # postDbPath 内（applyStatus の後）から refreshCorrections を呼ぶ
+    m2 = re.search(r"const postDbPath = async \(field\) => \{(?P<block>.*?)\n            \};", html, re.DOTALL)
+    assert m2 is not None, "postDbPath の定義が見つからない"
+    assert "refreshCorrections()" in m2.group("block")
+    assert re.search(r"applyStatus\(await fetchStatus\(\)\);\s*\n\s*await refreshCorrections\(\);", m2.group("block"))

@@ -5,6 +5,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from app.calc import available_names
+from app.services.correction_approval_service import (
+    CorrectionApprovalService,
+    CorrectionConflictError,
+    CorrectionServiceUnavailable,
+    ProposalNotFoundError,
+)
 from app.services.receipt_service import ReceiptService
 from app.services.receipt_list_service import ReceiptListService
 from app.services.template_admin_service import (
@@ -43,6 +49,11 @@ def _parse_names(values: Iterable[Any], known_names: Iterable[str] | None = None
         if raw not in names:
             names.append(raw)
     return names
+
+
+def _is_safe_file_stem(file_stem: str) -> bool:
+    """file_stem が空でなく、パス区切り・バックスラッシュ・`..` を含まないこと（パストラバーサル防止）。"""
+    return bool(file_stem) and "/" not in file_stem and "\\" not in file_stem and ".." not in file_stem
 
 
 def create_app(
@@ -89,6 +100,22 @@ def create_app(
     ) -> ReceiptListService:
         """一覧ページ用サービス（JSON のみ参照、DB 不要）"""
         return ReceiptListService(output_dir)
+
+    def get_correction_approval_service(
+        output_dir: Path = Depends(get_output_dir),
+        db_path: Path | None = Depends(get_db_path),
+    ) -> CorrectionApprovalService:
+        """トップページの表示名一覧の上部の補正案サービス（Issue #79）。計算・反映は共有 #75 に委譲済み。"""
+        return CorrectionApprovalService(output_dir, db_path)
+
+    def _correction_context(service: CorrectionApprovalService) -> dict:
+        """補正セクション断片の文脈（描画時全保留案・month なし・Q1c=A）。"""
+        return {"correction_proposals": service.list_pending_proposals()}
+
+    def _require_safe_file_stem(file_stem: str) -> None:
+        """パストラバーサル防止: 区切り / `..` を含む file_stem は 400。"""
+        if not _is_safe_file_stem(file_stem):
+            raise HTTPException(status_code=400, detail="不正な file_stem です")
 
     async def _list_context(request: Request, service: ReceiptListService, unprocessed: bool = False) -> dict:
         """クエリ（GET）とフォーム（PUT）の双方から一覧の文脈を構築する。
@@ -158,6 +185,69 @@ def create_app(
         context = await _list_context(request, service)
         return templates.TemplateResponse(request=request, name="list_table.html", context=context)
 
+    @app.get("/corrections", response_class=HTMLResponse)
+    async def correction_list_fragment(
+        request: Request,
+        service: CorrectionApprovalService = Depends(get_correction_approval_service),
+    ):
+        """補正案断片（GET /corrections）。fetch 再取得・テスト用。"""
+        return templates.TemplateResponse(
+            request=request, name="corrections.html", context=_correction_context(service)
+        )
+
+    @app.post("/corrections/{file_stem}/approve", response_class=HTMLResponse)
+    async def approve_correction(
+        file_stem: str,
+        request: Request,
+        service: CorrectionApprovalService = Depends(get_correction_approval_service),
+    ):
+        """明示承認: POST のときのみ共有サービス（#75）の承認・反映を実行する（fetch）。
+
+        表示・選択だけでは承認にならない（受け入れ条件）。proposal 本体は
+        サーバー側で再構築する（クライアントから approved_coords 等を受け取らない = 改ざん防止）。
+
+        [PR80-P2-3] busy 事前チェックは廃止。busy 確認から反映完了まで
+        controller.exclusive_section()（_scan_lock）でスキャンと直列化する。
+        WatchBusyError → 409。断片返却はロック外（既存位置のまま）。
+        """
+        _require_safe_file_stem(file_stem)
+        try:
+            with controller.exclusive_section():
+                service.approve(file_stem)
+        except WatchBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except CorrectionServiceUnavailable as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except ProposalNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except CorrectionConflictError as e:
+            # CorrectionPartialApplyError（部分反映）はサブクラスでここに来る（→ 409）。
+            raise HTTPException(status_code=409, detail=str(e))
+        return templates.TemplateResponse(
+            request=request, name="corrections.html", context=_correction_context(service)
+        )
+
+    @app.post("/corrections/{file_stem}/reject", response_class=HTMLResponse)
+    async def reject_correction(
+        file_stem: str,
+        request: Request,
+        service: CorrectionApprovalService = Depends(get_correction_approval_service),
+    ):
+        """明示拒否: 共有 approve を呼ばない（templates / structured data 不変）。
+
+        [PR80-P2-3] 状態変更のみでも承認と同じ exclusive_section 境界でラップする
+        （busy 確認から拒否記録まで _scan_lock で直列化）。WatchBusyError → 409。
+        """
+        _require_safe_file_stem(file_stem)
+        try:
+            with controller.exclusive_section():
+                service.reject(file_stem)
+        except WatchBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return templates.TemplateResponse(
+            request=request, name="corrections.html", context=_correction_context(service)
+        )
+
     @app.get("/admin/templates", response_class=HTMLResponse)
     async def admin_template_list(
         request: Request,
@@ -205,13 +295,21 @@ def create_app(
         return RedirectResponse(url="/admin/templates", status_code=303)
 
     @app.get("/", response_class=HTMLResponse)
-    async def read_root(request: Request, service: ReceiptService = Depends(get_receipt_service)):
-        """一覧ページ（操作パネル + 状態バー + 一覧）を表示"""
+    async def read_root(
+        request: Request,
+        service: ReceiptService = Depends(get_receipt_service),
+        correction_service: CorrectionApprovalService = Depends(get_correction_approval_service),
+    ):
+        """一覧ページ（操作パネル + 状態バー + 補正案 + 表示名一覧）を表示"""
         items = service.get_all_receipts()
         return templates.TemplateResponse(
             request=request,
             name="index.html",
-            context={"items": items, "ctl": controller.get_status()},
+            context={
+                "items": items,
+                "ctl": controller.get_status(),
+                "correction_proposals": correction_service.list_pending_proposals(),
+            },
         )
 
     @app.get("/{file_stem}", response_class=HTMLResponse)

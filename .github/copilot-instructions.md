@@ -93,6 +93,19 @@ Two processing paths matter in practice:
 2. Existing OCR JSON -> structured data: `main.py -> structural_parser.process_input_json()` -> the
    same extraction/normalization/persistence/output stages.
 
+Before implementation, route changes through the existing responsibility boundary:
+
+- Read the matching `.hermes/rules/*.md` file before changing CLI/watcher behavior, OCR preprocessing,
+  coordinate/date anchors, monthly compensation, or template-history behavior.
+- Read the matching `specs/*-spec.md` and `tasks/<issue>/` material for issue-specific compatibility rules.
+- Put CLI argument and environment defaults in `app/args.py`; put image orchestration in
+  `app/services/image_processing_service.py` or `ReceiptProcessor`; put SQLite CRUD in `app/db.py`.
+- Keep `main.py` and `app/web/server.py` thin. Web receipt mutations belong in `ReceiptUpdater`/
+  `OCRCoordinateService`, template basis changes in `TemplateAdminService`, and monthly JSON operations
+  in `ReceiptListService`.
+- Treat `docs/schema.sql` as the schema source of truth and make every schema change idempotent in
+  `app/db_migrations.py`; update both files together.
+
 Preserve that layering when changing code: OCR, normalization, persistence, and review UI each have distinct responsibilities.
 `main.py` and `app/args.py` are the CLI boundary; put processing orchestration in `app/services/` and SQLite
 CRUD in `app/db.py` rather than in routes or parser functions.
@@ -102,6 +115,11 @@ that path inserts a receipt, so reprocessing can create a duplicate. Persist coo
 the existing database update path instead.
 
 ## Key conventions
+
+- For change-sensitive behavior, use the repository documentation in this precedence:
+  `.hermes/rules/<topic>.md` for canonical operational rules, `specs/<feature>-spec.md` or
+  `tasks/<issue>/` for issue-specific compatibility, then `README.md`/`AGENTS.md` for the broad overview.
+  Do not infer behavior only from a single implementation file when a matching rule or spec exists.
 
 - Prefer the service/repository boundary already in `app/services/` and `app/db.py` instead of embedding DB logic in the web UI or parser layer.
 - Keep CLI behavior centralized in `app/args.py`; when adding options, follow the existing `--watch`, `--input-json`, `--serve`, and `--db-path` patterns.

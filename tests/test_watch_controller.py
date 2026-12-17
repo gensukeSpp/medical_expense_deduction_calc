@@ -708,6 +708,69 @@ def test_copy_image_concurrent_same_name_one_succeeds(tmp_path):
     assert ctl.pending_process is True
 
 
+# --- [PR80-P2-3] exclusive_section: 承認・拒否とスキャンの直列化境界 ---
+
+
+def test_exclusive_section_busy_while_scanning(tmp_path):
+    """スキャン実行中（_scan_lock 保持）→ exclusive_section は WatchBusyError。"""
+    entered = threading.Event()
+    release = threading.Event()
+    ctl = _start_slow_scan(tmp_path, entered, release)
+    try:
+        with pytest.raises(WatchBusyError):
+            with ctl.exclusive_section():
+                pass  # 到達しない
+    finally:
+        release.set()
+        ctl.stop_watch()
+
+
+def test_exclusive_section_busy_when_pending(tmp_path):
+    """pending_process=True（ロック外でも成立する状態）→ WatchBusyError。"""
+    ctl = _make_ctl(tmp_path, scan_fn=lambda *a, **k: 0)
+    ctl.copy_image("IMG_001.jpg", b"fake-jpeg-bytes")  # 自然な pending 状態を作る
+    assert ctl.pending_process is True
+    with pytest.raises(WatchBusyError):
+        with ctl.exclusive_section():
+            pass  # 到達しない
+
+
+def test_scan_skipped_while_exclusive_held(tmp_path):
+    """exclusive_section 保持中に _run_scan() を呼ぶと scan_fn は実行されない（skip）。"""
+    from unittest.mock import MagicMock
+
+    scan_fn = MagicMock(return_value=0)
+    ctl = _make_ctl(tmp_path, scan_fn=scan_fn)
+    with ctl.exclusive_section():
+        ctl._run_scan()  # non-blocking 取得に失敗してスキップされる
+    scan_fn.assert_not_called()
+    # ロック解放後は通常どおりスキャンできる（正常系）
+    ctl._run_scan()
+    scan_fn.assert_called_once()
+
+
+def test_exclusive_section_flag_injection_still_busy(tmp_path):
+    """_is_processing / _pending_process フラグの直接注入でも WatchBusyError（既存 busy 意味論の維持）。"""
+    ctl = _make_ctl(tmp_path, scan_fn=lambda *a, **k: 0)
+    ctl._is_processing = True
+    try:
+        with pytest.raises(WatchBusyError):
+            with ctl.exclusive_section():
+                pass
+    finally:
+        ctl._is_processing = False
+    ctl._pending_process = True
+    try:
+        with pytest.raises(WatchBusyError):
+            with ctl.exclusive_section():
+                pass
+    finally:
+        ctl._reset_pending()
+    # フラグ解除後は取得できる
+    with ctl.exclusive_section():
+        pass
+
+
 # --- 状態 ---
 
 

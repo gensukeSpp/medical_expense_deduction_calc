@@ -69,6 +69,34 @@
             return resp;
         }
 
+        // [PR80-P2-2] DB 切替後に補正カードを再取得する（GET /corrections 断片の置換）。
+        // DB 未選択で開いたページでも DB 選択直後にカードが描画される（リロード不要）。
+        async function refreshCorrections() {
+            const region = document.getElementById('correction-region');
+            if (!region) { return; }
+            try {
+                const resp = await fetch('/corrections');
+                if (resp.ok) { region.innerHTML = await resp.text(); }
+            } catch (e) { /* 取得失敗は次回のリロード/ポーリングで復旧 */ }
+        }
+
+        async function decideCorrection(fileStem, action) {
+            try {
+                const resp = await fetch('/corrections/' + encodeURIComponent(fileStem) + '/' + action, { method: 'POST' });
+                if (!resp.ok) {
+                    let detail = String(resp.status);
+                    try {
+                        const j = await resp.json();
+                        if (j.detail) { detail = j.detail; }
+                    } catch (e) { /* JSON でなければステータス番号のまま */ }
+                    throw new Error(detail);
+                }
+                const region = document.getElementById('correction-region');
+                if (region) { region.innerHTML = await resp.text(); }
+                showError('');
+            } catch (e) { showError(e.message); }
+        }
+
         async function pollStatus() {
             try {
                 applyStatus(await fetchStatus());
@@ -130,6 +158,7 @@
                     await postForm('/config', fd);
                     showError('');
                     applyStatus(await fetchStatus());
+                    await refreshCorrections(); // [PR80-P2-2] DB 切替後に補正カードを再取得
                 } catch (e) { showError(e.message); }
             };
             if (dbApply) {
@@ -177,6 +206,14 @@
                     } catch (e) { showError(e.message); }
                 });
             }
+
+            // 補正案の承認/拒否: fetch POST + 断片 swap（Issue #79）
+            document.addEventListener('click', async (e) => {
+                const btn = e.target.closest('.correction-approve, .correction-reject');
+                if (!btn) { return; }
+                const action = btn.classList.contains('correction-approve') ? 'approve' : 'reject';
+                await decideCorrection(btn.dataset.fileStem, action);
+            });
 
             pollStatus();
         });
@@ -240,6 +277,11 @@
     <div id="status-bar" style="width:100%; border:1px solid #ccc; padding:8px; margin-bottom:12px; box-sizing:border-box;">
         watch: {{ 'ON' if ctl.watch_on else 'OFF' }} / process: {{ '実行中' if ctl.is_processing else '待機中' }}
         {% if ctl.last_error %} / エラー: {{ ctl.last_error }}{% endif %}
+    </div>
+
+    <!-- 補正案セクション（Issue #79）: 表示名一覧の直上。承認/拒否は fetch 基（htmx ではない） -->
+    <div id="correction-region">
+        {% include "corrections.html" %}
     </div>
 
     {% if items %}

@@ -799,10 +799,28 @@ def apply_approved_correction_with_receipt(
     Returns:
         True で反映成功。テンプレ未学習または coord_basis が topmost でない場合は False。
         ② 適用中の ValueError は例外として伝播（同一 Tx により ① も巻き戻る）。
+
+        [PR80-P2-1] receipt_id 指定時、同一 (receipt_id, history_reason) の承認マーカーが
+        template_history に存在すれば DB 更新を再実行せず True を返す（=「DB は承認済み状態」）。
+        部分反映（DB 反映済み・structured ファイル書込失敗）後の再試行はファイル修復のみに
+        なり、DB の行数は増えない。Tx 内の照会により CLI/Web 並行承認の TOCTOU も塞ぐ。
+        ``apply_approved_correction``（receipt 無しの薄いラッパー）は receipt_id=None のため
+        ガード対象外（挙動不変）。
     """
     conn = get_db_connection(db_path)
     try:
         with conn:
+            if receipt_id:
+                # [PR80-P2-1] 承認重複防止ガード: 同一 receipt × 同一理由の承認マーカーが存在する場合、
+                # DB 更新を再実行しない（部分反映後の再試行 = ファイル修復のみの経路。Tx 内照会により
+                # CLI/Web 並行承認の TOCTOU も塞ぐ）。True = 「DB は承認済み状態」を意味する。
+                # receipt_id 無し（apply_approved_correction thin wrapper）は対象外（挙動不変）。
+                already = conn.execute(
+                    "SELECT 1 FROM template_history WHERE receipt_id = ? AND change_reason = ? LIMIT 1",
+                    (str(receipt_id), history_reason),
+                ).fetchone()
+                if already:
+                    return True
             cursor = conn.execute(
                 """
                 SELECT id, version, coords_corrections, coord_basis

@@ -70,3 +70,32 @@ structured data の `name` / `amount` 抽出値が壊れている可能性を OC
   ①が False のとき②も更新しない（連動）。
 - 詳細仕様: `specs/template-history-correction-approval-spec.md`。
   CLI/Web UI の対話・HTTP は親 Issue #74（別 PR）。
+
+## #79 Web 承認 UI / API（CorrectionApprovalService）
+
+Issue #79 で Web 経路が追加された。共有 `CorrectionProposalService`（#75）を Web から
+利用するオーケストレーター `app/services/correction_approval_service.py` を新設し、
+route（`app/web/server.py`）は薄い境界（ガード → サービス呼出 → 例外の HTTPException 化 →
+断片返却）のみ。CLI 承認 UI（#77）は `on_processed` 注入方式で Web に発火しないため、
+Web 承認は fetch/HTTP の独立経路。
+
+- **表示位置**: トップページ（`/`・index.html）の「表示名」一覧の直上 `#correction-region`
+  （corrections.html 断片の include）。`/list` には置かない。
+- **トリガー**: 「読み込む」（POST /images）連動・一件ずつ。/images はコピーのみで処理は
+  watch 非同期 → 補正案は処理完了＋ポーリング reload（structured_count 増加検知）後に現れる。
+- **探索スコープ**: 描画時に保留中の全補正案を計算・表示（month スコープなし・状態なし・
+  restart 安全）。差分のある name/amount のみ表示。候補なし・差分なし・履歴なし・非 topmost は
+  共有 build_proposal が None → カード非表示。
+- **承認は明示 POST のみ**: `POST /corrections/{file_stem}/approve`。proposal 本体は
+  サーバー側で再構築する（クライアントから approved_coords 等を受け取らない = 改ざん防止）。
+  反映は #75 の `approve` に一任（templates + structured + 履歴スナップショットを単一 Tx・
+  process_input_json 再実行なし）。表示・再描画だけでは承認にならない。
+- **拒否は DB 不変**: `POST /corrections/{file_stem}/reject`。共有 approve を呼ばず
+  in-memory 記録（`_REJECTED`・キー=file_stem）でカードを非表示にする。restart で記録は消える
+  （CLI #77 `_DECIDED` と同一挙動・永続化は対象外）。
+- **fetch 基**: トップページは htmx を読まない。イベント委譲で fetch POST し、応答断片を
+  `#correction-region` の innerHTML に置換。`/list` の htmx は触らない。
+- **失敗経路マッピング**: db_path None → 503 / 候補なし・不正参照・receipt 不在 → 404 /
+  controller busy（scan 処理中・処理待ち）→ 409 / file_stem 不正（空・`/`・`\`・`..`）→ 400
+  （`_is_safe_file_stem`）。承認済み receipts は差分なしのため再 approve は 404（= 既に反映）。
+- 詳細仕様: `specs/template-history-web-approval-spec.md`。
