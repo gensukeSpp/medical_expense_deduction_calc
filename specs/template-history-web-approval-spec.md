@@ -167,12 +167,15 @@ GET /corrections  （断片。fetch 再取得・DB 切替後の再取得 refresh
 - **部分反映の恒久失敗**（権限・ディスク等）: カードは残り続けるが、再試行はファイル修復のみ
   （DB 重複なし）。恒久的に修復できない場合はユーザーが手動で structured を修正するまで
   エラーを繰り返す（detail が都度部分反映を明示）。
-- **Web 修正経路（template_feedback）の busy ガード欠如（follow-up 候補）**: Web 修正
+- **Web 修正経路（template_feedback）の busy ガード欠如（Issue #81 で対応済み）**: Web 修正
   `PUT /{file_stem}`（templates read-modify-write・version+1）と補填額保存 `PUT /list/items/...`
   （structured 全ファイル書換）は busy ガードを持たず、承認と同じ「クリニック最新テンプレの
-  read-modify-write」を行うため並行実行で lost-update リスクがある。PR #80 の指摘範囲外。
-  修正候補（exclusive_section への両 route 追加 / file_stem 単位ロックレジストリ / 楽観ロック）は
-  `tasks/pr_80/plan.md` のスコープ外節を参照。別 Issue で対応する。
+  read-modify-write」を行うため並行実行で lost-update リスクがあった（PR #80 の指摘範囲外）。
+  Issue #81 で修正候補①（exclusive_section への両 route 追加）を採用: 両 route を
+  `controller.exclusive_section()`（承認・拒否と同じ `_scan_lock` 排他境界）でラップし、
+  `WatchBusyError` → 409（detail = `watch_controller.WATCH_EDIT_BUSY_MESSAGE`）。
+  詳細は `.hermes/rules/design-decisions.md`「Web UI の状態変更の原子性」および
+  `tasks/issue_81/plan.md` 参照。
 - **CLI とのプロセス間競合**: CLI 承認と Web 承認が同一 receipt に並行して到達しても、Tx 内
   マーカーガードは DB 重複を防ぐ。ただし両者が同時に実行された場合のファイル書換の
   last-write-wins は SQLite / ファイルロックの範囲（本対応のスコープ外・ユーザー決定:

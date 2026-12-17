@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-11-12
+updated: 2026-12-17
 ---
 
 # Issue #54 仕様: 抽出データの月別一覧表示と合計計算
@@ -65,12 +65,17 @@ updated: 2026-11-12
 |------------------|------|
 | `GET /list?month&sort&names` | 一覧ページ全文 |
 | `GET /list/table?month&sort&names` | 一覧断片（htmx swap 対象） |
-| `PUT /list/items/{file_stem}/compensation` | 補填額を保存し、一覧断片を返す（htmx） |
+| `PUT /list/items/{file_stem}/compensation` | 補填額を保存し、一覧断片を返す（htmx）。[Issue #81] `controller.exclusive_section()` でラップし watch（scan/pending）と直列化 → busy 時 409 |
 
 - `names` はカンマ区切り文字列と複数パラメータの両方を受け付ける（重複は除去）。
 - **PUT では `request.query_params` が空になる**（htmx は include した値をフォーム形式で送る）。
   そのため文脈の構築は GET ではクエリ、PUT では `await request.form()` を読む。
 - 補填額の保存対象 JSON が無い場合は 404。
+- [Issue #81] 補填額保存は補正承認・拒否と同じ `_scan_lock` 排他境界
+  （`controller.exclusive_section()`）で直列化する。busy 時は `WatchBusyError` → 409
+  （detail = `watch_controller.WATCH_EDIT_BUSY_MESSAGE`）。UI は `htmx:responseError`
+  ハンドラ（`preventDefault` で swap 破壊を防止）が `#busy-error` にメッセージを表示し、
+  一覧表と入力値を保持する。
 
 ## 5. htmx の配線（HTML 上の制約）
 
@@ -102,6 +107,7 @@ updated: 2026-11-12
 | 補填額が空・非数値 | 0 として扱い、JSON にも 0 で保存 |
 | データが無い月を指定 | 空の表 + 合計 0 円（エラーにしない） |
 | 補填額の保存対象が無い | 404 |
+| watch のスキャン中 / pending 処理中（busy）に補填額保存 [Issue #81] | 409（detail = `WATCH_EDIT_BUSY_MESSAGE`。UI は `#busy-error` に表示し一覧を壊さない） |
 
 ## 8. スコープ外
 

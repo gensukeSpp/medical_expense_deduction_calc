@@ -87,3 +87,9 @@ mtime ガードに頼らず再処理が決定的に止まる。失敗画像は�
 - スキャンは `_run_scan` 内で設定（input_dir / preprocess_mode / db_path）をロック保持中に
   読み取るため、設定更新とのスナップショット競合が起きない。
 - pending の解除もロック内で行い、コピーとの状態遷移を直列化する。
+- [Issue #81] 補正承認・拒否（PR #80）に加え、Web 編集 `PUT /{file_stem}` と補填額保存
+  `PUT /list/items/{stem}/compensation` も同一の `_scan_lock`（`exclusive_section`）で直列化する。
+  busy → 409 の detail は編集・補填が `WATCH_EDIT_BUSY_MESSAGE`
+  （「画像読み込み中でなければ、 watch を停止させてください」）、承認・拒否は `BUSY_MESSAGE` のまま。
+  編集・補填の 409 は UI 側で `htmx:responseError`（`preventDefault` により htmx の swap
+  破壊を防止）が `#busy-error` に表示し、フォーム入力値・一覧表を保持する。
