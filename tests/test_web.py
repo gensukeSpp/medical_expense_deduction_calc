@@ -1670,3 +1670,49 @@ def test_reject_uses_exclusive_boundary(correction_env):
         assert _template_version(correction_env.db) == 1
     finally:
         ctl._reset_pending()
+
+
+# --- PR #80: DB 切替後の補正断片再取得（[P2]#2） ---
+
+
+def test_corrections_fragment_after_db_switch(correction_env):
+    """DB 未選択で開いた状態 → POST /config db_path → GET /corrections にカードが出る。
+
+    postDbPath の JS fetch（refreshCorrections）が依存するサーバ側の裏付け検証。
+    JS 自体の配線は test_index_post_db_path_refreshes_corrections（regex）で固定する。
+    """
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=None)
+    with TestClient(app) as c:
+        # DB 未選択: カードなし
+        resp0 = c.get("/corrections")
+        assert resp0.status_code == 200
+        assert "correction-card" not in resp0.text
+        # DB 切替: POST /config db_path
+        r = c.post("/config", data={"db_path": str(correction_env.db)}, follow_redirects=False)
+        assert r.status_code == 303
+        # 再取得（GET /corrections）→ 新 DB のカードが描画される
+        resp = c.get("/corrections")
+        assert resp.status_code == 200
+        assert "name: 山田 → 山田太郎" in resp.text
+        assert "correction-card" in resp.text
+
+
+def test_index_post_db_path_refreshes_corrections():
+    """index.html の regex 検証: refreshCorrections 定義 + postDbPath からの呼出 + fetch('/corrections')。
+
+    Jinja の改行で空白一致が壊れるため既存の HTML/JS regex 規約に従う。
+    """
+    html_path = Path(__file__).resolve().parent.parent / "app" / "web" / "templates" / "index.html"
+    html = html_path.read_text(encoding="utf-8")
+    # refreshCorrections 関数定義（fetch('/corrections') + #correction-region の innerHTML 置換）
+    m = re.search(r"async function refreshCorrections\(\)\s*\{(?P<body>.*?)\n        \}", html, re.DOTALL)
+    assert m is not None, "refreshCorrections の定義が見つからない"
+    body = m.group("body")
+    assert "fetch('/corrections')" in body
+    assert "correction-region" in body
+    assert "innerHTML" in body
+    # postDbPath 内（applyStatus の後）から refreshCorrections を呼ぶ
+    m2 = re.search(r"const postDbPath = async \(field\) => \{(?P<block>.*?)\n            \};", html, re.DOTALL)
+    assert m2 is not None, "postDbPath の定義が見つからない"
+    assert "refreshCorrections()" in m2.group("block")
+    assert re.search(r"applyStatus\(await fetchStatus\(\)\);\s*\n\s*await refreshCorrections\(\);", m2.group("block"))
