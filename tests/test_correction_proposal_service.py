@@ -395,3 +395,61 @@ def test_approve_does_not_rerun_process_input_json(temp_db, tmp_path):
     m.assert_not_called()
     with get_db_connection(temp_db) as conn:
         assert conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"] == 1
+
+
+# ── PR #80: 承認反映の重複防止ガード（[P2]#1） ─────────────────────
+
+
+def test_duplicate_approval_does_not_duplicate_db_rows(temp_db, tmp_path):
+    """同一 receipt への 2 回目の承認反映は DB を重複させない（PR #80 review [P2]#1）。
+
+    1 回目: templates version 1→2 + template_history 1 行 + corrections 1 行。
+    2 回目: 変更なし（version 据え置き・履歴/corrections 行の増加なし）で True。
+    """
+    from app.db import (
+        apply_approved_correction_with_receipt,
+        get_db_connection,
+        insert_receipt,
+        upsert_clinic,
+        upsert_template,
+    )
+
+    upsert_clinic(temp_db, "c1", "X")
+    upsert_template(temp_db, "t1", "c1", version=1, coords_corrections={"name": "OLD"}, coord_basis="topmost")
+    insert_receipt(temp_db, "R1", "/x/R1.jpg", None, {"name": ""})
+
+    coords = {"name": _box(100, 110)}
+    updates = {"name": {"before": "", "after": "山田太郎"}}
+
+    def _apply() -> bool:
+        return apply_approved_correction_with_receipt(
+            temp_db,
+            "c1",
+            coords,
+            changed_fields=["name"],
+            history_reason="template_history_approval",
+            receipt_id="R1",
+            structured_updates=updates,
+        )
+
+    def _snapshot():
+        with get_db_connection(temp_db) as conn:
+            return (
+                conn.execute("SELECT version FROM templates WHERE id='t1'").fetchone()["version"],
+                conn.execute("SELECT COUNT(*) AS c FROM template_history").fetchone()["c"],
+                conn.execute("SELECT COUNT(*) AS c FROM corrections").fetchone()["c"],
+                conn.execute("SELECT normalized_json FROM receipts WHERE id='R1'").fetchone()[0],
+            )
+
+    # 1 回目: 反映される（version 2・履歴 1 行・corrections 1 行）
+    assert _apply() is True
+    v1, hist1, corr1, norm1 = _snapshot()
+    assert (v1, hist1, corr1) == (2, 1, 1)
+
+    # 2 回目: 同一呼び出し → True だが DB は重複しない（ガードで再実行されない）
+    assert _apply() is True
+    v2, hist2, corr2, norm2 = _snapshot()
+    assert v2 == v1  # version 据え置き（+1 しない）
+    assert hist2 == hist1  # 履歴行の増加なし
+    assert corr2 == corr1  # corrections 行の増加なし
+    assert norm2 == norm1  # receipts.normalized_json も不変
