@@ -20,7 +20,12 @@ from app.services.template_admin_service import (
     TemplateBasisConflictError,
 )
 from app.services import watch_controller
-from app.services.watch_controller import DEFAULT_INPUT_DIR, WatchBusyError, WatchController
+from app.services.watch_controller import (
+    DEFAULT_INPUT_DIR,
+    WATCH_EDIT_BUSY_MESSAGE,
+    WatchBusyError,
+    WatchController,
+)
 
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
@@ -175,11 +180,18 @@ def create_app(
         request: Request,
         service: ReceiptListService = Depends(get_receipt_list_service),
     ):
-        """補填額を保存し、その月の一覧断片を返す（htmx）。"""
+        """補填額を保存し、その月の一覧断片を返す（htmx）。
+
+        [Issue81] watch（scan/pending）と直列化するため exclusive_section でラップする。
+        WatchBusyError → 409（detail = WATCH_EDIT_BUSY_MESSAGE）。
+        """
         form = await request.form()
         value = form.get("compensation", "")
         try:
-            service.save_compensation(file_stem, value)
+            with controller.exclusive_section():
+                service.save_compensation(file_stem, value)
+        except WatchBusyError as exc:
+            raise HTTPException(status_code=409, detail=WATCH_EDIT_BUSY_MESSAGE) from exc
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="File not found")
         context = await _list_context(request, service)
@@ -352,7 +364,10 @@ def create_app(
                     updates[key] = value
 
         try:
-            result = service.update_receipt(file_stem, updates)
+            with controller.exclusive_section():
+                result = service.update_receipt(file_stem, updates)
+        except WatchBusyError as exc:
+            raise HTTPException(status_code=409, detail=WATCH_EDIT_BUSY_MESSAGE) from exc
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="File not found")
 

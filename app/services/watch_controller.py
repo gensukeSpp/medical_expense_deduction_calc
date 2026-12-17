@@ -33,6 +33,10 @@ REQUIRED_TABLES = ("receipts", "clinics", "templates", "corrections")
 # [PR59-中3] スキャン処理中の変更拒否メッセージ（/images・/config の 409 detail と同じ）
 BUSY_MESSAGE = "処理中です。完了までお待ちください"
 
+# [Issue81] 編集・補填保存を watch と直列化するときの busy 通知メッセージ
+# （watch スキャン中 / pending 処理中の 409 で UI に表示）
+WATCH_EDIT_BUSY_MESSAGE = "画像読み込み中でなければ、 watch を停止させてください"
+
 
 class WatchBusyError(RuntimeError):
     """スキャン処理中で状態確認＋変更を原子的に実行できない場合に送出する。
