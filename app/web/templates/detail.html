@@ -166,6 +166,21 @@
             .actions { flex-direction: column; }
         }
     </style>
+    <script>
+      // [Issue81] watch 処理中の 409 でフォームを壊さず busy メッセージを表示する
+      document.addEventListener('htmx:responseError', function (evt) {
+        if (evt.detail.xhr.status !== 409) return;
+        evt.preventDefault();
+        var text = evt.detail.xhr.responseText || '';
+        var msg = text;
+        try {
+          var j = JSON.parse(text);
+          if (j && j.detail) msg = j.detail;
+        } catch (e) {}
+        var el = document.getElementById('busy-error');
+        if (el) { el.textContent = 'エラー: ' + msg; el.style.color = '#c00'; }
+      });
+    </script>
 </head>
 <body>
     <div class="container">
@@ -174,6 +189,7 @@
             <h1>領収書詳細</h1>
         </div>
 
+        <div id="busy-error"></div>
         <div class="card">
             <form hx-put="{{ file_stem }}" hx-target="this" hx-swap="outerHTML">
                 {% for field_name, field_info in fields %}
