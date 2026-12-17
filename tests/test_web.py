@@ -1515,3 +1515,158 @@ def test_correction_file_stem_guard():
     assert _is_safe_file_stem("a/b") is False
     assert _is_safe_file_stem("a\\b") is False
     assert _is_safe_file_stem("") is False
+
+
+# --- PR #80: busy 境界の直列化（exclusive_section）と部分反映の route 表示 ---
+
+
+def test_approve_409_while_scan_running(correction_env):
+    """スキャン実行中に承認要求 → 409（exclusive_section による競合時保証）+ DB 不変。"""
+    import threading
+
+    from app.services.watch_controller import BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_scan(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=10)
+
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=slow_scan,
+        ocr_factory=lambda: object(),
+    )
+    ctl.start_watch()
+    assert entered.wait(timeout=5), "scan が開始されない"
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            resp = c.post("/corrections/IMG_001_100/approve")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == BUSY_MESSAGE
+        assert _template_version(correction_env.db) == 1
+    finally:
+        release.set()
+        ctl.stop_watch()
+
+
+def test_approve_partial_file_failure_409_and_retry_no_duplicate(correction_env, monkeypatch):
+    """部分反映 → 409（detail に部分反映明示）→ 修復成功条件で再 POST → DB 重複なし + ファイル修復。"""
+    import json as _json
+
+    import app.services.correction_proposal_service as svc_mod
+    from app.db import upsert_template
+
+    # 実世界の形状: template coords は学習済み（正しい値の位置を指す）。
+    # 部分反映後の再承認でも proposal 再構築の差分が残る経路を再現する。
+    upsert_template(correction_env.db, "t1", "c1", 1, dict(correction_env.hist_coords), coord_basis="topmost")
+
+    # stateful fake: 1 回目のみファイル書込失敗（2 回目は実関数 = 修復成功条件）
+    real_apply = svc_mod._apply_structured_file
+    state = {"calls": 0}
+
+    def flaky(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return False
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(svc_mod, "_apply_structured_file", flaky)
+    app = create_app(output_dir=str(correction_env.out_dir), db_path=str(correction_env.db))
+    with TestClient(app) as c:
+        # 1st POST → 409・detail に部分反映明示・template version == 2
+        r1 = c.post("/corrections/IMG_001_100/approve")
+        assert r1.status_code == 409
+        assert "DB は更新済み" in r1.json()["detail"]
+        assert _template_version(correction_env.db) == 2
+        conn = sqlite3.connect(str(correction_env.db))
+        try:
+            hist = conn.execute("SELECT COUNT(*) FROM template_history").fetchone()[0]
+            corr = conn.execute("SELECT COUNT(*) FROM corrections").fetchone()[0]
+        finally:
+            conn.close()
+        assert (hist, corr) == (2, 2)  # h1 + 承認 1 / name・amount 各 1
+        # 2nd POST（修復成功条件）→ 200・断片にカードなし・DB 重複なし + ファイル修復
+        r2 = c.post("/corrections/IMG_001_100/approve")
+        assert r2.status_code == 200
+        assert "correction-card" not in r2.text
+        assert "補正候補はありません" in r2.text
+        assert _template_version(correction_env.db) == 2
+        conn = sqlite3.connect(str(correction_env.db))
+        try:
+            hist2 = conn.execute("SELECT COUNT(*) FROM template_history").fetchone()[0]
+            corr2 = conn.execute("SELECT COUNT(*) FROM corrections").fetchone()[0]
+        finally:
+            conn.close()
+        assert (hist2, corr2) == (2, 2)  # 行数は不変（DB 重複なし）
+        data = _json.loads(correction_env.structured_path.read_text(encoding="utf-8"))
+        assert data["name"] == "山田太郎"  # ファイル修復済み
+        assert data["amount"] == 3800
+
+
+def test_approve_409_when_scan_lock_held_without_flag(correction_env):
+    """[PR80-P2-3] ロック保持中だが busy フラグ未設定の窓（スキャン開始〜フラグ設定間など）でも 409。
+
+    旧 route の事前チェック（is_processing / pending を見る）はこの窓を素通りし、
+    承認がスキャンと並行して走っていた（TOCTOU）。exclusive_section はロック取得
+    自体を busy 判定にするため、この窓でも承認を拒否する。
+    """
+    from app.services.watch_controller import BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    # フラグを立てずにロックだけ保持する（busy 判定窓の再現）
+    assert ctl._scan_lock.acquire(blocking=False)
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            resp = c.post("/corrections/IMG_001_100/approve")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == BUSY_MESSAGE
+        assert _template_version(correction_env.db) == 1  # DB 不変
+    finally:
+        ctl._scan_lock.release()
+
+
+def test_reject_uses_exclusive_boundary(correction_env):
+    """拒否も exclusive_section 境界で実行される（pending 時 409）。"""
+    from app.services.watch_controller import BUSY_MESSAGE, WatchController
+
+    base = correction_env.db.parent
+    ctl = WatchController(
+        input_dir=str(base / "input"),
+        output_dir=str(correction_env.out_dir),
+        processed_dir=str(base / "processed"),
+        failed_dir=str(base / "failed"),
+        db_path=str(correction_env.db),
+        data_dir=str(base / "data"),
+        scan_fn=lambda *a, **k: None,
+        ocr_factory=lambda: object(),
+    )
+    ctl.copy_image("IMG_001.jpg", b"fake-jpeg-bytes")  # pending 状態を作る
+    try:
+        app = create_app(output_dir=str(correction_env.out_dir), controller=ctl)
+        with TestClient(app) as c:
+            resp = c.post("/corrections/IMG_001_100/reject")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == BUSY_MESSAGE
+        assert _template_version(correction_env.db) == 1
+    finally:
+        ctl._reset_pending()

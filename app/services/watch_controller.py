@@ -11,6 +11,8 @@ import logging
 import os
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from app import watcher
@@ -260,6 +262,34 @@ class WatchController:
             # [PR59-中3] pending 解除も _scan_lock 内で行い、copy_image との
             # 状態遷移を直列化する（解除とコピーの競合を防ぐ）
             self._clear_pending_if_consumed()
+            self._scan_lock.release()
+
+    @contextmanager
+    def exclusive_section(self) -> Iterator[None]:
+        """[PR80-P2-3] 補正承認・拒否とスキャンを直列化する排他境界。
+
+        _scan_lock を non-blocking 取得する（スキャン中・設定変更中は WatchBusyError
+        → route は 409）。ロック保持中 `_is_processing` は必ず False（_run_scan は
+        ロック内で立てる）だが、pending_process はロック外でも True になり得るため
+        両フラグをロック内で再確認する（テスト等のフラグ直接注入への防御も兼ねる）。
+
+        排他意味:
+        - スキャン中に承認 → ロック取得失敗 → WatchBusyError（競合時保証）。
+        - 承認中にスキャン周期 → _run_scan の non-blocking 取得に失敗して
+          そのサイクルはスキップされる（承認完了後のサイクルで処理される）。
+        - デッドロック free: 保持中に controller のメソッドを呼ぶサービスは無い
+          （承認 service は DB + ファイルのみ操作するためロックの入れ子なし）。
+
+        Raises:
+            WatchBusyError: スキャン中・設定変更中・処理中・処理待ちの場合。
+        """
+        if not self._scan_lock.acquire(blocking=False):
+            raise WatchBusyError(BUSY_MESSAGE)
+        try:
+            if self._is_processing or self._pending_process:
+                raise WatchBusyError(BUSY_MESSAGE)
+            yield
+        finally:
             self._scan_lock.release()
 
     def _reset_pending(self) -> None:

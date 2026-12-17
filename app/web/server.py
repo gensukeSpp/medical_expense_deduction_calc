@@ -112,11 +112,6 @@ def create_app(
         """補正セクション断片の文脈（描画時全保留案・month なし・Q1c=A）。"""
         return {"correction_proposals": service.list_pending_proposals()}
 
-    def _require_correction_not_busy() -> None:
-        """[Q2=A] ロック中（scan 処理中 / 処理待ち）→ 409（既存 WatchBusyError→409 方針踏襲）。"""
-        if controller.is_processing or controller.pending_process:
-            raise HTTPException(status_code=409, detail=watch_controller.BUSY_MESSAGE)
-
     def _require_safe_file_stem(file_stem: str) -> None:
         """パストラバーサル防止: 区切り / `..` を含む file_stem は 400。"""
         if not _is_safe_file_stem(file_stem):
@@ -210,16 +205,23 @@ def create_app(
 
         表示・選択だけでは承認にならない（受け入れ条件）。proposal 本体は
         サーバー側で再構築する（クライアントから approved_coords 等を受け取らない = 改ざん防止）。
+
+        [PR80-P2-3] busy 事前チェックは廃止。busy 確認から反映完了まで
+        controller.exclusive_section()（_scan_lock）でスキャンと直列化する。
+        WatchBusyError → 409。断片返却はロック外（既存位置のまま）。
         """
-        _require_correction_not_busy()
         _require_safe_file_stem(file_stem)
         try:
-            service.approve(file_stem)
+            with controller.exclusive_section():
+                service.approve(file_stem)
+        except WatchBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         except CorrectionServiceUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e))
         except ProposalNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except CorrectionConflictError as e:
+            # CorrectionPartialApplyError（部分反映）はサブクラスでここに来る（→ 409）。
             raise HTTPException(status_code=409, detail=str(e))
         return templates.TemplateResponse(
             request=request, name="corrections.html", context=_correction_context(service)
@@ -231,10 +233,17 @@ def create_app(
         request: Request,
         service: CorrectionApprovalService = Depends(get_correction_approval_service),
     ):
-        """明示拒否: 共有 approve を呼ばない（templates / structured data 不変）。"""
-        _require_correction_not_busy()
+        """明示拒否: 共有 approve を呼ばない（templates / structured data 不変）。
+
+        [PR80-P2-3] 状態変更のみでも承認と同じ exclusive_section 境界でラップする
+        （busy 確認から拒否記録まで _scan_lock で直列化）。WatchBusyError → 409。
+        """
         _require_safe_file_stem(file_stem)
-        service.reject(file_stem)
+        try:
+            with controller.exclusive_section():
+                service.reject(file_stem)
+        except WatchBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return templates.TemplateResponse(
             request=request, name="corrections.html", context=_correction_context(service)
         )
