@@ -129,7 +129,7 @@ def test_substring_box_is_matched_for_name():
 
     structured = {"name": "学", "clinic": "X", "amount": 3800, "date": None}
     entries = [
-        _entry("相原", 80, 86),
+        _entry("〇〇", 80, 86),
         _entry("学様", 84, 92),
         _entry("合計", 10, 20),
         _entry("3,800円", 15, 25),
@@ -178,9 +178,9 @@ def test_label_variants_are_recognized():
     """
     from app.services.template_history_reference import evaluate_extraction
 
-    structured = {"name": "相原学", "clinic": "X", "amount": 3800, "date": None}
+    structured = {"name": "〇〇学", "clinic": "X", "amount": 3800, "date": None}
     entries = [
-        _entry("相原学", 100, 110),
+        _entry("〇〇学", 100, 110),
         _entry("学様", 10, 20),
         _entry("3,800円", 100, 110),
         _entry("保険合計", 10, 20),

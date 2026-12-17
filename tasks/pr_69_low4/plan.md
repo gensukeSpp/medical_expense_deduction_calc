@@ -27,7 +27,7 @@ PR #69 レビュー（`.github/reports/pr-69-review.md`）低-4 の指摘:
   - docstring に指摘 4 の記述を追記。
 - `tests/test_llm_wrapper.py`: テスト 1 件追加。
   - `test_extract_clinic_candidates_excludes_date_and_amount_lines`:
-    「調剤日 2026/09/29」「調剤報酬 1,990円」を除外し、「なの花薬局札幌二十四軒店」
+    「調剤日 2026/09/29」「調剤報酬 1,990円」を除外し、「なの花薬局〇〇〇〇〇〇店」
     （漢数字を含む名称行）を残す。
 - `specs/clinic-template-selection-spec.md`: 判定仕様に除外条件を追記、検証のテスト件数を更新。
 

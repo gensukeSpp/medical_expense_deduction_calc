@@ -39,7 +39,7 @@ graph LR
         entries = [
             {"text": "調剤日：2026/09/02", "box": [[132, 269], [453, 269], [453, 300], [132, 300]]},
             {"text": "発行日：2026/09/02", "box": [[127, 298], [454, 297], [454, 331], [127, 332]]},
-            {"text": "なの花薬局札幌二十四軒店", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
+            {"text": "なの花薬局〇〇〇〇〇〇店", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
             {"text": "3,200円", "box": [[638, 710], [700, 710], [700, 750], [638, 750]]},
         ]
         # date 基準テンプレート: date box 原点、他フィールドは date-box 左上起点で相対座標
@@ -243,7 +243,7 @@ git commit -m "feat #42: date 基準テンプレートでも2候補のdate ancho
         from app.db import upsert_clinic, upsert_template, insert_receipt
 
         clinic_id = str(uuid.uuid4())
-        upsert_clinic(temp_db, clinic_id, "なの花薬局札幌二十四軒店")
+        upsert_clinic(temp_db, clinic_id, "なの花薬局〇〇〇〇〇〇店")
         upsert_template(
             temp_db,
             str(uuid.uuid4()),
@@ -262,7 +262,7 @@ git commit -m "feat #42: date 基準テンプレートでも2候補のdate ancho
         entries = [
             {"text": "調剤日：2026/09/02", "box": [[132, 269], [453, 269], [453, 300], [132, 300]]},
             {"text": "発行日：2026/09/02", "box": [[127, 298], [454, 297], [454, 331], [127, 332]]},
-            {"text": "なの花薬局札幌二十四軒店", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
+            {"text": "なの花薬局〇〇〇〇〇〇店", "box": [[142, 72], [620, 73], [620, 101], [142, 100]]},
             {"text": "3,200", "box": [[638, 710], [700, 710], [700, 750], [638, 750]]},
         ]
         raw_path.write_text(json.dumps(entries), encoding="utf-8")
@@ -272,13 +272,13 @@ git commit -m "feat #42: date 基準テンプレートでも2候補のdate ancho
             str(uuid.uuid4()),
             str(raw_path),
             entries,
-            {"clinic": "なの花薬局札幌二十四軒店", "amount": 3200, "date": "2026-09-02"},
+            {"clinic": "なの花薬局〇〇〇〇〇〇店", "amount": 3200, "date": "2026-09-02"},
             clinic_id,
         )
 
         output_dir = tmp_path / "out"
         output_dir.mkdir()
-        structured = {"clinic": "なの花薬局札幌二十四軒店", "amount": None, "date": "2026-09-02", "name": None}
+        structured = {"clinic": "なの花薬局〇〇〇〇〇〇店", "amount": None, "date": "2026-09-02", "name": None}
         result = apply_date_anchor_normalization(raw_path, structured, temp_db, output_dir=output_dir)
 
         # date 基準へ再正規化された
@@ -287,7 +287,7 @@ git commit -m "feat #42: date 基準テンプレートでも2候補のdate ancho
         assert reraw[0]["box"][0] == [0, 0]
 
         # 座標抽出が structured に反映され、structured_data.json に書かれる
-        assert structured["clinic"] == "なの花薬局札幌二十四軒店"
+        assert structured["clinic"] == "なの花薬局〇〇〇〇〇〇店"
         out = output_dir / "e_6-structured_data.json"
         assert out.exists()
         written = json.loads(out.read_text(encoding="utf-8"))
@@ -442,7 +442,7 @@ from app.db import get_latest_template_by_clinic, get_clinic_by_name
 shutil.copy("data/verify-01.db", "/tmp/_v45.db")
 RAW = Path("output_json/IMG_20260929_104357-1_1790647522-raw_data.json")
 entries = read_json(RAW)
-con = get_clinic_by_name("/tmp/_v45.db", "なの花薬局札幌二十四軒店")
+con = get_clinic_by_name("/tmp/_v45.db", "なの花薬局〇〇〇〇〇〇店")
 tpl = get_latest_template_by_clinic("/tmp/_v45.db", con["id"])
 coords = tpl["coords_corrections"]
 cands = find_date_candidates(entries, tpl and None)  # structured_date は raw から

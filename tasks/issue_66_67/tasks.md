@@ -152,7 +152,7 @@ def match_template_by_layout(
         self._seed_pharmacy(temp_db, [[-8, 908.0], [493, 908.0], [493, 938.999999], [-8, 938.999999]])
         sel = select_clinic_by_template(self._candidates(), temp_db)
         assert sel is not None
-        assert sel["name"] == "なの花薬局札幌二十四軒店"
+        assert sel["name"] == "なの花薬局〇〇〇〇〇〇店"
 ```
 
 実行: `uv run pytest tests/test_structural_parser.py::TestSelectClinicByTemplate::test_boundary_distance_within_epsilon_adopts_candidate -q`

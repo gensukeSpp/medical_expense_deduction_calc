@@ -4,7 +4,7 @@
 
 Date 基準による座標正規化（#39）の自動遷移は、実データ検証の結果 **`coord_basis` が常に
 `'topmost'` のままで `'date'` に遷移しない** ことが確認された（`data/verify-01.db` の
-`なの花薬局札幌二十四軒店`: date box 学習済みなのに 1 レシート内に date 候補が 2 件あり
+`なの花薬局〇〇〇〇〇〇店`: date box 学習済みなのに 1 レシート内に date 候補が 2 件あり
 `resolve_date_anchor()` が曖昧と判定 → 自動遷移が常に None）。
 
 検証段階のアプリであるため、**Web フォームから手動で coord_basis を topmost → date へ切り替え**、

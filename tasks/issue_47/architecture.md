@@ -118,10 +118,10 @@ tests/test_verify_date_anchor.py  # ツールの単体テスト（git add -f で
 
 ## サンプル入力（リポジトリ内で実データとして使えるもの）
 
-- DB: `data/verify-01.db` — なの花薬局札幌二十四軒店 template が `coord_basis='date'`、date box は原点
+- DB: `data/verify-01.db` — なの花薬局〇〇〇〇〇〇店 template が `coord_basis='date'`、date box は原点
   （例 `[1,0],[273,11],...`）。
 - raw / structured: `output_json/IMG_20261028_155506_1793242101-{raw,structured}_data.json`
-  （clinic=なの花薬局札幌二十四軒店, date=2026-10-28）。
+  （clinic=なの花薬局〇〇〇〇〇〇店, date=2026-10-28）。
 - raw: `output_json/IMG_20260929_104357_1790614680-raw_data.json` は「調剤日/発行日」の**同日付候補 2 件**
   （2026-09-02）を持つため、候補一覧表示の確認に有用（対応 template が date でない場合は exit 2 になる）。
 
@@ -131,6 +131,6 @@ tests/test_verify_date_anchor.py  # ツールの単体テスト（git add -f で
 - `[段階1]` candidates 2 件（`調剤日：2026/10/28` box `[7,295]..` / `発行日：2026/10/28` box `[6,325]..`）。
 - `[段階2]` レイアウト整合スコアリングで `調剤日` box `[[7,295],[279,306],[278,337],[6,326]]` を採用。
 - `[段階3]` 適用オフセット `(6, 295)`。
-- `[段階4]` 抽出 `name='相原'` / `clinic='なの花薬局札幌二十四軒店'` / `amount='￥1,450'`。exit 0。
+- `[段階4]` 抽出 `name='〇〇'` / `clinic='なの花薬局〇〇〇〇〇〇店'` / `amount='￥1,450'`。exit 0。
 - 実行前後で raw / db の sha256 一致（オリジナル不変）。
 - 前提不成立（clinic が DB に無い）例 → `[前提不成立] ...` で exit 2。

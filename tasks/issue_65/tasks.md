@@ -31,15 +31,15 @@ def test_extract_clinic_candidates_order_and_boxes():
     from app.llm_extractor import extract_clinic_candidates
 
     entries = [
-        {"text": "しんかメンタルクリニック", "confidence": 0.95,
+        {"text": "しん〇〇〇〇〇クリニック", "confidence": 0.95,
          "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
         {"text": "2026/09/02", "confidence": 0.90,
          "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
-        {"text": "なの花薬局札幌二十四軒店", "confidence": 0.97,
+        {"text": "なの花薬局〇〇〇〇〇〇店", "confidence": 0.97,
          "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
     ]
     cands = extract_clinic_candidates(entries)
-    assert [c["name"] for c in cands] == ["しんかメンタルクリニック", "なの花薬局札幌二十四軒店"]
+    assert [c["name"] for c in cands] == ["しん〇〇〇〇〇クリニック", "なの花薬局〇〇〇〇〇〇店"]
     assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]
     assert cands[1]["box"] == [[11, 959], [474, 951], [474, 988], [11, 996]]
 
@@ -49,16 +49,16 @@ def test_extract_clinic_candidates_skips_boxless_and_nonmatches():
     from app.llm_extractor import extract_clinic_candidates
 
     entries = [
-        {"text": "しんかメンタルクリニック", "confidence": 0.95,
+        {"text": "しん〇〇〇〇〇クリニック", "confidence": 0.95,
          "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
         {"text": "ただのテキスト", "confidence": 0.90,
          "box": [[60, 300], [200, 300], [200, 340], [60, 340]]},
-        {"text": "なの花薬局札幌二十四軒店", "confidence": 0.97, "box": None},
+        {"text": "なの花薬局〇〇〇〇〇〇店", "confidence": 0.97, "box": None},
         {"text": "処方せん", "confidence": 0.90,
          "box": [[20, 400], [200, 400], [200, 440], [20, 440]]},
     ]
     cands = extract_clinic_candidates(entries)
-    assert [c["name"] for c in cands] == ["しんかメンタルクリニック"]
+    assert [c["name"] for c in cands] == ["しん〇〇〇〇〇クリニック"]
     assert cands[0]["box"] == [[19, 169], [456, 172], [456, 206], [19, 203]]
 ```
 
@@ -127,7 +127,7 @@ class TestSelectClinicByTemplate:
     def _seed_pharmacy(temp_db: Path, clinic_box, *, coord_basis="topmost") -> str:
         from app.db import get_or_create_clinic, upsert_template
 
-        clinic_id = get_or_create_clinic(temp_db, "なの花薬局札幌二十四軒店")
+        clinic_id = get_or_create_clinic(temp_db, "なの花薬局〇〇〇〇〇〇店")
         upsert_template(
             temp_db,
             str(uuid.uuid4()),
@@ -148,8 +148,8 @@ class TestSelectClinicByTemplate:
     @staticmethod
     def _candidates():
         return [
-            {"name": "しんかメンタルクリニック", "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
-            {"name": "なの花薬局札幌二十四軒店", "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
+            {"name": "しん〇〇〇〇〇クリニック", "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
+            {"name": "なの花薬局〇〇〇〇〇〇店", "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
         ]
 
     def test_prefers_matching_template_candidate(self, temp_db):
@@ -158,7 +158,7 @@ class TestSelectClinicByTemplate:
         self._seed_pharmacy(temp_db, [[20, 944], [527, 940], [527, 977], [20, 981]])
         sel = select_clinic_by_template(self._candidates(), temp_db)
         assert sel is not None
-        assert sel["name"] == "なの花薬局札幌二十四軒店"
+        assert sel["name"] == "なの花薬局〇〇〇〇〇〇店"
 
     def test_skips_candidate_with_far_template(self, temp_db):
         from app.structural_parser import select_clinic_by_template
@@ -279,7 +279,7 @@ uv run pytest tests/test_structural_parser.py -q
         amount をレシート外座標にして区別する。"""
         from app.db import get_or_create_clinic
 
-        cid = get_or_create_clinic(temp_db, "なの花薬局札幌二十四軒店")
+        cid = get_or_create_clinic(temp_db, "なの花薬局〇〇〇〇〇〇店")
         upsert_template(
             temp_db,
             str(uuid.uuid4()),
@@ -291,32 +291,32 @@ uv run pytest tests/test_structural_parser.py -q
             },
         )
         ocr = [
-            {"text": "相原 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
-            {"text": "しんかメンタルクリニック", "confidence": 0.95, "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
+            {"text": "〇〇 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
+            {"text": "しん〇〇〇〇〇クリニック", "confidence": 0.95, "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
             {"text": "調剂日：2026/09/02", "confidence": 0.90, "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
             {"text": "￥1,450", "confidence": 0.90, "box": [[492, 677], [691, 682], [689, 717], [547, 710]]},
-            {"text": "なの花薬局札幌二十四軒店", "confidence": 0.97, "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
+            {"text": "なの花薬局〇〇〇〇〇〇店", "confidence": 0.97, "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
         ]
         raw_path = temp_output_dir / "pharmacy-receipt.json"
         write_json_atomic(raw_path, ocr)
         result = process_input_json(raw_path, model="mock", output_dir=temp_output_dir, db_path=temp_db)
         assert result is not None
-        assert result["clinic"] == "なの花薬局札幌二十四軒店"
+        assert result["clinic"] == "なの花薬局〇〇〇〇〇〇店"
 
     def test_clinic_candidate_selection_no_template_keeps_first(self, temp_output_dir, temp_db):
         """Issue #65: DB テンプレートが無ければ最初の候補（医療機関名）のまま（後方互換）。"""
         ocr = [
-            {"text": "相原 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
-            {"text": "しんかメンタルクリニック", "confidence": 0.95, "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
+            {"text": "〇〇 学", "confidence": 0.95, "box": [[18, 51], [244, 49], [252, 123], [74, 119]]},
+            {"text": "しん〇〇〇〇〇クリニック", "confidence": 0.95, "box": [[19, 169], [456, 172], [456, 206], [19, 203]]},
             {"text": "調剂日：2026/09/02", "confidence": 0.90, "box": [[10, 235], [400, 238], [400, 269], [10, 265]]},
             {"text": "￥1,450", "confidence": 0.90, "box": [[492, 677], [691, 682], [689, 717], [547, 710]]},
-            {"text": "なの花薬局札幌二十四軒店", "confidence": 0.97, "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
+            {"text": "なの花薬局〇〇〇〇〇〇店", "confidence": 0.97, "box": [[11, 959], [474, 951], [474, 988], [11, 996]]},
         ]
         raw_path = temp_output_dir / "pharmacy-no-template.json"
         write_json_atomic(raw_path, ocr)
         result = process_input_json(raw_path, model="mock", output_dir=temp_output_dir, db_path=temp_db)
         assert result is not None
-        assert result["clinic"] == "しんかメンタルクリニック"
+        assert result["clinic"] == "しん〇〇〇〇〇クリニック"
 ```
 
 期待出力（実装前）:
