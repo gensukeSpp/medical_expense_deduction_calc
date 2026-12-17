@@ -45,6 +45,9 @@ uv run pytest -k "test_parse" -v
 uv run python tasks/issue_4/run_e2e.py
 uv run pytest tests/test_migrations.py tests/test_db.py -q
 uv run pytest tests/test_template_history_reference.py tests/test_coordinate_service.py -q
+uv run pytest tests/test_correction_proposal_service.py tests/test_correction_approval_service.py tests/test_cli_approval.py -q
+uv run pytest tests/test_watch_controller.py tests/test_watcher_integration.py -q
+uv run pytest tests/test_receipt_processor.py tests/test_image_processing_service.py -q
 ```
 
 Format and lint checks:
@@ -164,6 +167,12 @@ the existing database update path instead.
   - `.hermes/rules/monthly-list-calculation.md`: monthly list filtering and compensation-based contribution calculations
   - `.hermes/rules/design-decisions.md`: cross-cutting compatibility decisions
 - Prefer targeted validation (`uv run pytest tests/...` or `uv run pytest -k <pattern>`) before broader runs.
+- `tests/conftest.py` redirects `WatchController.DATA_DIR` to an isolated temporary directory and
+  fails the suite if the real `data/` directory changes. Use `tmp_path`/`tmp_path_factory` and the
+  existing DB fixtures rather than writing fixed paths under `data/`.
+- For correction proposals, test the shared proposal/service flow before UI wiring:
+  `CorrectionProposalService` computes candidates, while `CorrectionApprovalService` owns Web approval
+  orchestration and `approve()` is the only explicit DB/JSON mutation path.
 
 ## Where to start for focused changes
 
