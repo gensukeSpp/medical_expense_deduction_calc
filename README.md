@@ -151,4 +151,4 @@ python main.py --input-json <path_to_ocr_json> --db-path data/db.sqlite3
 - 要件定義: `要件定義書.md`
 - スキーマ: `docs/schema.sql`
 - 開発環境: `docs/DEVELOPMENT.md`
-- アーキテクチャスナップショット: `docs/architecture/` 配下
+- ~~アーキテクチャスナップショット: `docs/architecture/` 配下~~
